@@ -13,7 +13,8 @@ import webbrowser
 from pathlib import Path
 
 
-SITE = "https://robit-man.github.io/tty/"
+SITE = "https://tty.pointblankllc.com/"
+RELAY_LINK = re.compile(r"https://tty\.pointblankllc\.com/#tty=v3\.([a-f0-9]{64})\.[A-Za-z0-9_-]{43}")
 ENDPOINT = re.compile(r"https://([a-z0-9-]+\.trycloudflare\.com)\b", re.IGNORECASE)
 BUNDLE = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
 WINDOWS = sys.platform == "win32"
@@ -22,12 +23,13 @@ CLOUDFLARED = BUNDLE / ("cloudflared.exe" if WINDOWS else "cloudflared")
 WSL = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "wsl.exe"
 
 
-def browser_command() -> list[str]:
+def browser_command(*, relay: bool = False, cycle: bool = False) -> list[str]:
+    mode = ["--relay-desktop", *(["--cycle"] if cycle else [])] if relay else ["--desktop", str(CLOUDFLARED)]
     if not WINDOWS:
         launcher = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, __file__]
-        return [*launcher, "--desktop", str(CLOUDFLARED)]
+        return [*launcher, *mode]
 
-    # Both SSH and cloudflared run in the default WSL distribution. This keeps
+    # The gateway runs in the default WSL distribution. This keeps
     # the gateway bound to its own loopback on every WSL networking mode.
     try:
         directory = subprocess.check_output(
@@ -38,7 +40,8 @@ def browser_command() -> list[str]:
         raise RuntimeError("Install WSL 2 and initialize a Linux distribution to start Browser Terminal.") from exc
     return [
         str(WSL), "--exec", "/usr/bin/python3", "-I",
-        f"{directory}/cloudflared_quick_tunnel_gateway.py", "--desktop", f"{directory}/cloudflared",
+        f"{directory}/cloudflared_quick_tunnel_gateway.py",
+        *(mode if relay else ["--desktop", f"{directory}/cloudflared"]),
     ]
 
 
@@ -67,21 +70,21 @@ class Tray:
         self.icon.title = title
         self.icon.update_menu()
 
-    def start(self, browser: bool) -> None:
+    def start(self, browser: bool, *, relay: bool = False, cycle: bool = False) -> None:
         if self.busy:
             return
         self.busy = True
-        self.update("Starting Quick Tunnel…")
-        threading.Thread(target=self.run, args=(browser,), daemon=True).start()
+        self.update("Connecting the terminal relay…" if relay else "Starting Quick Tunnel…")
+        threading.Thread(target=self.run, args=(browser, relay, cycle), daemon=True).start()
 
-    def run(self, browser: bool) -> None:
+    def run(self, browser: bool, relay: bool, cycle: bool) -> None:
         with self.lock:
             self.stop_locked()
-            token = secrets.token_urlsafe(32) if browser else ""
+            token = secrets.token_urlsafe(32) if browser and not relay else ""
             ready = threading.Event()
             try:
                 if browser:
-                    command = browser_command()
+                    command = browser_command(relay=relay, cycle=cycle)
                 else:
                     try:
                         with socket.create_connection(("127.0.0.1", 22), timeout=1):
@@ -95,7 +98,7 @@ class Tray:
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=PROCESS_FLAGS,
                 )
                 self.process = process
-                if process.stdin:
+                if process.stdin and token:
                     process.stdin.write(token.encode("ascii") + b"\n")
                     process.stdin.flush()
                 threading.Thread(target=self.read, args=(process, token, ready), daemon=True).start()
@@ -109,7 +112,7 @@ class Tray:
                 if self.process is process:
                     self.stop_locked()
                     self.busy = False
-                    self.update("Quick Tunnel did not register in time")
+                    self.update("Terminal relay did not register in time" if relay else "Quick Tunnel did not register in time")
 
     def read(self, process, token: str, ready: threading.Event) -> None:
         endpoint = ""
@@ -118,6 +121,16 @@ class Tray:
         with process.stdout:
             for raw_line in process.stdout:
                 line = raw_line.decode("utf-8", errors="replace")
+                relay = RELAY_LINK.fullmatch(line.strip())
+                if relay and not ready.is_set():
+                    with self.lock:
+                        if self.process is not process:
+                            return
+                        self.endpoint = relay[1]
+                        self.link = relay[0]
+                        self.busy = False
+                        ready.set()
+                        self.update("Relay terminal " + self.endpoint[:8])
                 match = ENDPOINT.search(line)
                 if match:
                     endpoint = match.group(1).lower()
@@ -161,7 +174,7 @@ class Tray:
 
 
 def main() -> int:
-    if sys.argv[1:2] == ["--desktop"] and not WINDOWS:
+    if sys.argv[1:2] in (["--desktop"], ["--relay-desktop"]) and not WINDOWS:
         from cloudflared_quick_tunnel_gateway import main as gateway_main
 
         return gateway_main()
@@ -189,6 +202,8 @@ def main() -> int:
         item(lambda _: icon.title, lambda: None, enabled=False),
         pystray.Menu.SEPARATOR,
         item("Start / cycle browser terminal", lambda: tray.start(True), enabled=lambda _: not tray.busy),
+        item("Start Relay terminal", lambda: tray.start(True, relay=True), enabled=lambda _: not tray.busy),
+        item("Cycle Relay address", lambda: tray.start(True, relay=True, cycle=True), enabled=lambda _: not tray.busy),
         item("Start / cycle SSH tunnel (port 22)", lambda: tray.start(False), enabled=lambda _: not tray.busy),
         item("Copy browser terminal link", lambda: pyperclip.copy(tray.link), enabled=lambda _: bool(tray.link)),
         item("Copy endpoint", lambda: pyperclip.copy(tray.endpoint), enabled=lambda _: bool(tray.endpoint)),

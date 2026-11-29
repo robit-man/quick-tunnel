@@ -161,6 +161,22 @@ cloudflared access tcp --hostname ENDPOINT --url localhost:9000
 
 Then point the application at `localhost:9000`.
 
+## TTY Relay
+
+Start **Relay terminal** in the tray or run `cloudflared-quick-tunnelctl start --relay` on Linux. Copy the full machine link from **Copy browser terminal link**, open it in [TTY](https://tty.pointblankllc.com/), and sign in with an SSH account allowed by that machine. macOS and Windows use the same tray actions. Windows hosts the SSH terminal inside its configured WSL distribution.
+
+```sh
+cloudflared-quick-tunnelctl start --relay
+cloudflared-quick-tunnelctl cycle --relay
+cloudflared-quick-tunnelctl stop
+```
+
+The machine link stays the same across stop and start, network changes, and reinstalls that keep the private state. **Cycle Relay address** generates a new address and access secret, closes the active connections, and retires the old link. Stop takes the machine offline and keeps its current address for the next start. The relay connects while the tray's gateway is running.
+
+A random 256-bit identity is stored per local user. Linux's broker keeps it in a private state directory keyed by Unix UID. The desktop gateway stores it under the user's `~/.local/state/pointblank-tty` directory. Distinct derived keys handle host registration and end-to-end Noise authentication. The public room address is a hash of the registration key. The link contains a separate secret and should be shared like a password.
+
+Both sides connect outbound over WebSocket on HTTPS port 443. The relay routes encrypted terminal frames to the tray gateway. The gateway uses the existing verified OpenSSH connection to port 22. Relay mode can run alongside an installed copy of cloudflared for the other tray modes and starts its own transport process directly. It forwards browser terminal sessions only.
+
 ## Browser Terminal
 
 1. Open [TTY](https://robit-man.github.io/tty/) in a current browser with Web Crypto X25519 support, such as Safari 18.4 or later. You can also host the standalone [index.html](index.html) on an HTTPS origin you trust.

@@ -28,9 +28,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from cloudflared_quick_tunnel_relay import RELAY_MODE, TTY_SITE, RelayIdentity, load_identity
+
 
 VERSION = "2.0.0"
 SOCKET_PATH = Path("/run/cloudflared-quick-tunnel/control.sock")
+STATE_DIRECTORY = Path("/var/lib/cloudflared-quick-tunnel")
 EXECUTABLE_PATH = "/usr/local/bin:/usr/bin:/bin"
 BUNDLED_CLOUDFLARED = Path(__file__).with_name("cloudflared-quick-tunnel-cloudflared")
 CLOUDFLARED = str(BUNDLED_CLOUDFLARED) if BUNDLED_CLOUDFLARED.is_file() else (
@@ -95,6 +98,7 @@ class TunnelSession:
     gateway: subprocess.Popen[bytes] | None = None
     gateway_control: socket.socket | None = field(default=None, repr=False)
     token: str | None = field(default=None, repr=False)
+    relay_link: str | None = field(default=None, repr=False)
     state: str = "stopped"
     endpoint: str | None = None
     assigned_endpoint: str | None = None
@@ -117,7 +121,14 @@ class TunnelSession:
     def _status_locked(self, browser_sessions: list[dict] | None = None) -> dict[str, Any]:
         if browser_sessions is None and self.state == "ready" and self.gateway_control is not None:
             browser_sessions = self._browser_control_locked({"action": "list"})["sessions"]
-        pid = self.process.pid if self.process and self.process.poll() is None else None
+        process = self.process or self.gateway
+        pid = process.pid if process and process.poll() is None else None
+        endpoint_url = TTY_SITE if self.mode == RELAY_MODE and self.endpoint else (
+            f"https://{self.endpoint}" if self.endpoint else None
+        )
+        browser_url = self.relay_link or (
+            f"https://{self.endpoint}/#tty=v2.{self.token}" if self.endpoint and self.token else None
+        )
         return {
             "version": VERSION,
             "owner_uid": self.uid,
@@ -126,11 +137,8 @@ class TunnelSession:
             "mode": self.mode,
             "port": self.port,
             "endpoint": self.endpoint,
-            "endpoint_url": f"https://{self.endpoint}" if self.endpoint else None,
-            "browser_url": (
-                f"https://{self.endpoint}/#tty=v2.{self.token}"
-                if self.state == "ready" and self.endpoint and self.token else None
-            ),
+            "endpoint_url": endpoint_url,
+            "browser_url": browser_url if self.state == "ready" else None,
             "browser_sessions": browser_sessions or [],
             "pid": pid,
             "started_at": self.started_at,
@@ -142,10 +150,11 @@ class TunnelSession:
             if STOP_EVENT.is_set():
                 raise RequestError("Quick Tunnel service is shutting down")
             self._notice_exit_locked()
+            process = self.process or self.gateway
             if (
                 not force
-                and self.process
-                and self.process.poll() is None
+                and process
+                and process.poll() is None
                 and self.port == port
                 and self.mode == mode
                 and self.state == "ready"
@@ -155,7 +164,7 @@ class TunnelSession:
                     return status
                 raise RequestError(self.last_error or "Quick Tunnel session control is unavailable")
 
-            if mode == BROWSER_MODE:
+            if mode in (BROWSER_MODE, RELAY_MODE):
                 if self.uid == 0:
                     raise RequestError("Browser terminal mode requires a non-root Unix user")
                 if not local_ssh_is_open():
@@ -184,6 +193,21 @@ class TunnelSession:
                 "PATH": EXECUTABLE_PATH,
                 "USER": self.username,
             }
+            if mode == RELAY_MODE:
+                try:
+                    identity = load_identity(STATE_DIRECTORY / f"relay-{self.uid}", rotate=force)
+                    self._start_gateway_locked(drop_privileges, environment, identity)
+                except (RequestError, OSError, ValueError) as exc:
+                    message = str(exc) if isinstance(exc, RequestError) else "Could not load the private Relay identity"
+                    self._fail_locked(message)
+                    raise RequestError(message) from exc
+                self.endpoint = identity.address
+                self.relay_link = identity.link
+                self.state = "ready"
+                self.started_at = utc_now()
+                LOG.info("started TTY Relay uid=%s", self.uid)
+                return self._status_locked()
+
             scheme = "ssh" if port == 22 else "tcp"
             origin = f"{scheme}://127.0.0.1:{port}"
             if mode == BROWSER_MODE:
@@ -247,14 +271,17 @@ class TunnelSession:
                 self._fail_locked("Timed out waiting for the Quick Tunnel to register")
             raise RequestError(self.last_error or "Tunnel start was interrupted")
 
-    def _start_gateway_locked(self, drop_privileges: list[str], environment: dict[str, str]) -> int:
-        token = secrets.token_urlsafe(32)
+    def _start_gateway_locked(
+        self, drop_privileges: list[str], environment: dict[str, str], identity: RelayIdentity | None = None,
+    ) -> int:
+        token = identity.seed.hex() if identity else secrets.token_urlsafe(32)
         try:
             self.gateway_control, child_control = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             self.gateway_control.settimeout(5)
             with child_control:
                 gateway = subprocess.Popen(
-                    [*drop_privileges, "/usr/bin/python3", "-I", str(GATEWAY), str(child_control.fileno())],
+                    [*drop_privileges, "/usr/bin/python3", "-I", str(GATEWAY),
+                     *(["--relay"] if identity else []), str(child_control.fileno())],
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
@@ -267,15 +294,21 @@ class TunnelSession:
             with gateway.stdin as token_pipe, gateway.stdout as ready_pipe:
                 token_pipe.write(token.encode("ascii") + b"\n")
                 token_pipe.flush()
-                if not select.select([ready_pipe], [], [], 3)[0]:
-                    raise RequestError("Timed out starting the browser terminal gateway")
+                if not select.select([ready_pipe], [], [], 24 if identity else 3)[0]:
+                    raise RequestError("Timed out connecting to the TTY Relay" if identity else
+                                       "Timed out starting the browser terminal gateway")
                 announcement = os.read(ready_pipe.fileno(), 6)
-                port = int(announcement)
-                if not announcement.endswith(b"\n") or not 1 <= port <= 65535:
-                    raise ValueError("Invalid gateway port")
+                if identity:
+                    if announcement != b"ready\n":
+                        raise ValueError("Invalid Relay announcement")
+                    port = 0
+                else:
+                    port = int(announcement)
+                    if not announcement.endswith(b"\n") or not 1 <= port <= 65535:
+                        raise ValueError("Invalid gateway port")
         except (OSError, ValueError) as exc:
             raise RequestError("Unable to start the browser terminal gateway") from exc
-        self.token = token
+        self.token = identity.token if identity else token
         threading.Thread(
             target=self._watch_gateway,
             args=(gateway,),
@@ -333,6 +366,7 @@ class TunnelSession:
         self.gateway = None
         self.process = None
         self.token = None
+        self.relay_link = None
         self.endpoint = None
         self.assigned_endpoint = None
         self.registered = False
@@ -471,9 +505,9 @@ def handle_request(uid: int, gid: int, request: dict[str, Any]) -> dict[str, Any
         with session.lock:
             keep_current = action == "cycle" and "mode" not in request and "port" not in request
             mode = session.mode if keep_current else request.get("mode", NATIVE_MODE)
-            if mode not in (NATIVE_MODE, BROWSER_MODE):
+            if mode not in (NATIVE_MODE, BROWSER_MODE, RELAY_MODE):
                 raise RequestError("Unknown tunnel mode")
-            if mode == BROWSER_MODE and "port" in request:
+            if mode in (BROWSER_MODE, RELAY_MODE) and "port" in request:
                 raise RequestError("Browser terminal mode uses the local SSH service on port 22")
             default_port = (session.port or 22) if keep_current else 22
             port = validate_port(request.get("port", default_port))

@@ -165,6 +165,13 @@ class TunnelIndicator:
         self.browser_item.connect("activate", self.start_browser)
         self.menu.append(self.browser_item)
 
+        self.relay_item = Gtk.MenuItem(label="Start Relay terminal")
+        self.relay_item.connect("activate", self.start_relay, "start")
+        self.menu.append(self.relay_item)
+        self.cycle_relay_item = Gtk.MenuItem(label="Cycle Relay address")
+        self.cycle_relay_item.connect("activate", self.start_relay, "cycle")
+        self.menu.append(self.cycle_relay_item)
+
         self.custom_item = Gtk.MenuItem(label="Forward custom TCP port…")
         self.custom_item.connect("activate", self.choose_custom_port)
         self.menu.append(self.custom_item)
@@ -295,6 +302,8 @@ class TunnelIndicator:
         self.set_tunnel_icon("network-transmit-receive-symbolic", message)
         self.ssh_item.set_sensitive(False)
         self.browser_item.set_sensitive(False)
+        self.relay_item.set_sensitive(False)
+        self.cycle_relay_item.set_sensitive(False)
         self.custom_item.set_sensitive(False)
         self.stop_item.set_sensitive(False)
         self.refresh_item.set_sensitive(False)
@@ -359,6 +368,13 @@ class TunnelIndicator:
         self.run_request(
             {"action": "cycle", "mode": "browser-tty"},
             "Creating a new browser terminal tunnel…",
+            self.tunnel_started,
+        )
+
+    def start_relay(self, _item: Gtk.MenuItem, action: str) -> None:
+        self.run_request(
+            {"action": action, "mode": "relay-tty"},
+            "Connecting the terminal relay…",
             self.tunnel_started,
         )
 
@@ -538,7 +554,7 @@ class TunnelIndicator:
         state = response.get("state", "unknown")
         endpoint = response.get("endpoint")
         port = response.get("port")
-        browser_mode = response.get("mode") == "browser-tty"
+        browser_mode = response.get("mode") in ("browser-tty", "relay-tty")
         if isinstance(port, int):
             self.current_port = port
         self.endpoint = endpoint
@@ -570,6 +586,8 @@ class TunnelIndicator:
         self.stop_item.set_sensitive(state in {"ready", "starting", "error"})
         self.ssh_item.set_sensitive(True)
         self.browser_item.set_sensitive(True)
+        self.relay_item.set_sensitive(True)
+        self.cycle_relay_item.set_sensitive(True)
         self.custom_item.set_sensitive(True)
         self.refresh_item.set_sensitive(True)
 
@@ -585,6 +603,8 @@ class TunnelIndicator:
         self.stop_item.set_sensitive(False)
         self.ssh_item.set_sensitive(True)
         self.browser_item.set_sensitive(True)
+        self.relay_item.set_sensitive(True)
+        self.cycle_relay_item.set_sensitive(True)
         self.custom_item.set_sensitive(True)
         self.refresh_item.set_sensitive(True)
         self.notify("Quick Tunnel error", error, "dialog-error-symbolic")

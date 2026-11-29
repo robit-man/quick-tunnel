@@ -83,6 +83,7 @@ def build_parser() -> argparse.ArgumentParser:
         target.add_argument(
             "--browser", action="store_true", help="publish the browser terminal for local SSH",
         )
+        target.add_argument("--relay", action="store_true", help="publish local SSH through TTY Relay")
         add_json_option(command, suppress_default=True)
     return parser
 
@@ -99,7 +100,10 @@ def print_human(response: dict[str, Any], action: str) -> None:
         return
     state = response.get("state", "unknown")
     if state == "ready":
-        target = "browser terminal (local SSH)" if response.get("mode") == "browser-tty" else f"localhost:{response['port']}"
+        target = {
+            "browser-tty": "browser terminal (local SSH)",
+            "relay-tty": "TTY Relay (local SSH)",
+        }.get(response.get("mode"), f"localhost:{response['port']}")
         print(f"ready {response['endpoint']} -> {target}")
     elif state == "error":
         print(f"error: {response.get('last_error') or 'unknown error'}")
@@ -113,7 +117,9 @@ def main() -> int:
     if args.action == "end-session":
         payload["id"] = args.session_id
     if args.action in {"start", "cycle"}:
-        if args.browser:
+        if args.relay:
+            payload["mode"] = "relay-tty"
+        elif args.browser:
             payload["mode"] = "browser-tty"
         elif args.port is not None:
             payload["port"] = args.port

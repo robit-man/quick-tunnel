@@ -128,7 +128,9 @@ def restore_command(slot: dict) -> list[str] | None:
     if slot.get("state") not in ("starting", "ready") or not isinstance(user, str) or not user:
         return None
     runuser = shutil.which("runuser") or "/usr/sbin/runuser"
-    if mode == "browser-tty":
+    if mode == "relay-tty":
+        target = ["--relay"]
+    elif mode == "browser-tty":
         target = ["--browser"]
     elif mode == "native" and type(port) is int and 1 <= port <= 65535:
         target = ["--port", str(port)]

@@ -6,6 +6,7 @@ import importlib.util
 import io
 import socket
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -13,6 +14,7 @@ from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 
 
 def load_module(name: str, path: Path):
@@ -67,6 +69,32 @@ class DaemonCoreTests(unittest.TestCase):
         session = daemon.TunnelSession(0, 0, "root")
         with self.assertRaisesRegex(daemon.RequestError, "non-root"):
             session.start(22, force=False, mode=daemon.BROWSER_MODE)
+
+    def test_relay_launches_only_the_gateway_and_reuses_its_link(self) -> None:
+        with tempfile.TemporaryDirectory() as state:
+            session = daemon.TunnelSession(1000, 1000, "fixture")
+            gateway = Mock(pid=875)
+            gateway.poll.return_value = None
+
+            def start_gateway(_privileges, _environment, identity):
+                self.assertIsInstance(identity, daemon.RelayIdentity)
+                session.gateway = gateway
+                return 0
+
+            with patch.object(daemon, "STATE_DIRECTORY", Path(state)), patch.object(
+                daemon, "local_ssh_is_open", return_value=True
+            ), patch.object(daemon.pwd, "getpwuid", return_value=Mock(pw_dir=state)), patch.object(
+                session, "_start_gateway_locked", side_effect=start_gateway
+            ) as start, patch.object(session, "_terminate_process_locked"), patch.object(
+                daemon.subprocess, "Popen"
+            ) as cloudflared:
+                first = session.start(22, False, daemon.RELAY_MODE)
+                self.assertEqual(session.start(22, False, daemon.RELAY_MODE)["browser_url"], first["browser_url"])
+                self.assertEqual(start.call_count, 1)
+                session.stop()
+                self.assertEqual(session.start(22, False, daemon.RELAY_MODE)["browser_url"], first["browser_url"])
+                self.assertNotEqual(session.start(22, True, daemon.RELAY_MODE)["browser_url"], first["browser_url"])
+                cloudflared.assert_not_called()
 
     def test_gateway_exit_stops_cloudflared_and_revokes_link(self) -> None:
         gateway = Mock(returncode=1)

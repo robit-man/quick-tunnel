@@ -25,6 +25,7 @@ from websockets.legacy.server import WebSocketServerProtocol, serve
 
 # The daemon runs this file with python3 -I, which leaves its directory off sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from cloudflared_quick_tunnel_relay import RelayIdentity, load_identity, publish_relay  # noqa: E402
 from cloudflared_quick_tunnel_noise import MAX_MESSAGE, SecureSocket, SecureTransportError, respond  # noqa: E402
 from cloudflared_quick_tunnel_terminal import (  # noqa: E402
     ProtocolError, TerminalSession, control_message, dimensions, resize, start_ssh,
@@ -333,28 +334,76 @@ async def publish_desktop(port: int, cloudflared: str) -> None:
         pipe.close()
 
 
+async def publish_desktop_relay(port: int, identity: RelayIdentity) -> None:
+    loop = asyncio.get_running_loop()
+    eof = asyncio.StreamReader()
+    pipe, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(eof), sys.stdin.buffer)
+    tasks = [
+        asyncio.create_task(eof.read()),
+        asyncio.create_task(publish_relay(port, identity, on_ready=lambda: print(identity.link, flush=True))),
+    ]
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+    finally:
+        pipe.close()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 def main(args: list[str] | None = None) -> int:
     args = sys.argv[1:] if args is None else args
     if not os.getuid() or not os.geteuid() or not os.access(SSH, os.X_OK):
         return 1
-    token = sys.stdin.buffer.readline(45).rstrip(b"\n").decode("ascii", errors="replace")
-    if not TOKEN_RE.fullmatch(token) or not args:
+    if not args:
+        return 1
+    relay_desktop = args[0] == "--relay-desktop"
+    relay_broker = args[0] == "--relay"
+    identity = None
+    if relay_desktop:
+        try:
+            identity = load_identity(
+                Path.home() / ".local/state/pointblank-tty/relay-identity",
+                rotate=args[1:] == ["--cycle"],
+            )
+        except (OSError, ValueError):
+            print("Could not read or write the private Relay identity.", flush=True)
+            return 1
+    elif relay_broker:
+        try:
+            seed = bytes.fromhex(sys.stdin.buffer.readline(66).decode("ascii").strip())
+        except ValueError:
+            return 1
+        if len(seed) != 32 or len(args) != 2:
+            return 1
+        identity = RelayIdentity(seed)
+
+    token = identity.token if identity else sys.stdin.buffer.readline(45).rstrip(b"\n").decode("ascii", errors="replace")
+    if not TOKEN_RE.fullmatch(token):
         return 1
     os.environ["TERM"] = "xterm-256color"
     # A short path leaves space for OpenSSH's control sockets, including on macOS.
     with tempfile.TemporaryDirectory(prefix="quick-tunnel-tty-", dir="/tmp") as private_dir:
         directory = Path(private_dir)
-        if len(args) == 2 and args[0] == "--desktop":
+        if relay_desktop or (len(args) == 2 and args[0] == "--desktop"):
             with socket.socket() as ssh:
                 ssh.settimeout(1)
                 if ssh.connect_ex((SSH_HOST, 22)):
                     print("No local SSH server is accepting connections on port 22.", flush=True)
                     return 1
-            asyncio.run(run_gateway(token, directory, None, publish=lambda port: publish_desktop(port, args[1])))
+            publish = (lambda port: publish_desktop_relay(port, identity)) if relay_desktop else (
+                lambda port: publish_desktop(port, args[1])
+            )
+            asyncio.run(run_gateway(token, directory, None, publish=publish))
         else:
-            with socket.socket(fileno=int(args[0])) as control:
+            with socket.socket(fileno=int(args[-1])) as control:
                 control.set_inheritable(False)
-                asyncio.run(run_gateway(token, directory, control))
+                publish = None
+                if identity:
+                    publish = lambda port: publish_relay(port, identity, on_ready=lambda: print("ready", flush=True))
+                asyncio.run(run_gateway(token, directory, control, publish=publish))
     return 0
 
 

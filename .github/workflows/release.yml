@@ -100,7 +100,7 @@ jobs:
           bash packaging/fetch-cloudflared.sh cloudflared-linux-amd64 wsl
           mv vendor/cloudflared-windows-amd64.exe vendor/cloudflared.exe
           mv wsl/cloudflared-linux-amd64 wsl/cloudflared
-          cp src/cloudflared_quick_tunnel_{gateway,terminal,noise}.py wsl/
+          cp src/cloudflared_quick_tunnel_{gateway,terminal,noise,relay}.py wsl/
       - name: Build and verify Windows installer
         shell: pwsh
         run: |
