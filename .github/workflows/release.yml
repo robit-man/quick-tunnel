@@ -35,6 +35,8 @@ jobs:
           package/usr/libexec/cloudflared-quick-tunnel-cloudflared --version
           test -x package/usr/bin/cloudflared-quick-tunnel-indicator
           test -f package/usr/libexec/cloudflared_quick_tunnel_noise.py
+          test -f package/usr/libexec/cloudflared_quick_tunnel_relay.py
+          package/usr/bin/cloudflared-quick-tunnelctl start --help | grep -- --relay
       - uses: actions/upload-artifact@v4
         with:
           name: linux-${{ matrix.arch }}

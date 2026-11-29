@@ -184,10 +184,13 @@ def main() -> int:
     from PIL import Image, ImageDraw
 
     if sys.argv[1:] == ["--self-test"]:
-        if not WINDOWS:
-            from cloudflared_quick_tunnel_gateway import respond
+        if WINDOWS:
+            assert (BUNDLE / "wsl" / "cloudflared_quick_tunnel_relay.py").is_file()
+        else:
+            from cloudflared_quick_tunnel_gateway import publish_relay, respond
 
-            assert callable(respond)
+            assert callable(respond) and callable(publish_relay)
+            assert browser_command(relay=True)[-1] == "--relay-desktop"
         return subprocess.call([str(CLOUDFLARED), "--version"], creationflags=PROCESS_FLAGS)
 
     image = Image.new("RGBA", (64, 64))

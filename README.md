@@ -163,7 +163,7 @@ Then point the application at `localhost:9000`.
 
 ## TTY Relay
 
-Start **Relay terminal** in the tray or run `cloudflared-quick-tunnelctl start --relay` on Linux. Copy the full machine link from **Copy browser terminal link**, open it in [TTY](https://tty.pointblankllc.com/), and sign in with an SSH account allowed by that machine. macOS and Windows use the same tray actions. Windows hosts the SSH terminal inside its configured WSL distribution.
+Relay mode is available in tray v2.1.0 and later. Start **Relay terminal** in the tray or run `cloudflared-quick-tunnelctl start --relay` on Linux. Copy the full machine link from **Copy browser terminal link**, open it in [TTY](https://tty.pointblankllc.com/), and sign in with an SSH account allowed by that machine. macOS and Windows use the same tray actions. Windows hosts the SSH terminal inside its configured WSL distribution.
 
 ```sh
 cloudflared-quick-tunnelctl start --relay
