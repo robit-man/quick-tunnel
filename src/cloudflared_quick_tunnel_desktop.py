@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import os
 import re
 import secrets
@@ -12,6 +13,7 @@ import threading
 import webbrowser
 from pathlib import Path
 
+from cloudflared_quick_tunnel_qr import relay_qr_png
 from cloudflared_quick_tunnel_relay import encode_relay_key
 
 SITE = "https://tty.pointblankllc.com/"
@@ -24,11 +26,59 @@ CLOUDFLARED = BUNDLE / ("cloudflared.exe" if WINDOWS else "cloudflared")
 WSL = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "wsl.exe"
 
 
+def desktop_launcher() -> list[str]:
+    return [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, __file__]
+
+
+def read_qr_key() -> str:
+    if sys.stdin is not None:
+        return sys.stdin.buffer.read(65).decode("ascii")
+    if not WINDOWS:
+        return ""
+
+    # A Windows PyInstaller GUI executable has no Python stdin object even with a redirected pipe.
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    get_standard_handle = ctypes.windll.kernel32.GetStdHandle
+    get_standard_handle.argtypes = [wintypes.DWORD]
+    get_standard_handle.restype = wintypes.HANDLE
+    handle = get_standard_handle(-10)  # STD_INPUT_HANDLE
+    if not handle or handle == ctypes.c_void_p(-1).value:
+        return ""
+    with os.fdopen(msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY), "rb") as source:
+        return source.read(65).decode("ascii")
+
+
+def show_qr_window(*, self_test: bool = False) -> int:
+    import tkinter as tk
+
+    try:
+        png = relay_qr_png(read_qr_key())
+    except (ValueError, OSError):
+        return 2
+    if self_test:
+        tk.Tcl()  # Verify the frozen child can read its pipe and load Tcl.
+        return 0
+
+    window = tk.Tk()
+    window.title("Relay key QR")
+    window.resizable(False, False)
+    window.attributes("-topmost", True)
+    image = tk.PhotoImage(data=base64.b64encode(png).decode("ascii"))
+    tk.Label(window, text="Open TTY and select Scan QR.").pack(padx=14, pady=(14, 8))
+    tk.Label(window, image=image).pack(padx=14)
+    tk.Button(window, text="Close", command=window.destroy).pack(pady=14)
+    window.bind("<Escape>", lambda _event: window.destroy())
+    window.mainloop()
+    return 0
+
+
 def browser_command(*, relay: bool = False, cycle: bool = False) -> list[str]:
     mode = ["--relay-desktop", *(["--cycle"] if cycle else [])] if relay else ["--desktop", str(CLOUDFLARED)]
     if not WINDOWS:
-        launcher = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, __file__]
-        return [*launcher, *mode]
+        return [*desktop_launcher(), *mode]
 
     # The gateway runs in the default WSL distribution. This keeps
     # the gateway bound to its own loopback on every WSL networking mode.
@@ -63,6 +113,7 @@ class Tray:
         self.icon = icon
         self.lock = threading.Lock()
         self.process = None
+        self.qr_process = None
         self.endpoint = ""
         self.link = ""
         self.relay_key = ""
@@ -160,10 +211,31 @@ class Tray:
                 self.update(detail or "Quick Tunnel closed")
 
     def stop_locked(self) -> None:
+        qr, self.qr_process = self.qr_process, None
+        if qr is not None and qr.poll() is None:
+            qr.terminate()
+            try:
+                qr.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                qr.kill()
+                qr.wait()
         process, self.process = self.process, None
         self.endpoint = self.link = self.relay_key = ""
         if process is not None:
             stop_process(process)
+
+    def show_relay_qr(self) -> None:
+        with self.lock:
+            if self.busy or not self.relay_key or (self.qr_process and self.qr_process.poll() is None):
+                return
+            try:
+                qr = subprocess.Popen([*desktop_launcher(), "--show-relay-qr"], stdin=subprocess.PIPE,
+                                      creationflags=PROCESS_FLAGS)
+                self.qr_process = qr
+                with qr.stdin as pipe:
+                    pipe.write(self.relay_key.encode("ascii"))
+            except OSError:
+                self.update("Could not show the Relay key QR")
 
     def stop(self) -> None:
         with self.lock:
@@ -177,6 +249,8 @@ class Tray:
 
 
 def main() -> int:
+    if sys.argv[1:] in (["--show-relay-qr"], ["--test-relay-qr"]):
+        return show_qr_window(self_test=sys.argv[1] == "--test-relay-qr")
     if sys.argv[1:2] in (["--desktop"], ["--relay-desktop"]) and not WINDOWS:
         from cloudflared_quick_tunnel_gateway import main as gateway_main
 
@@ -187,6 +261,8 @@ def main() -> int:
     from PIL import Image, ImageDraw
 
     if sys.argv[1:] == ["--self-test"]:
+        subprocess.run([*desktop_launcher(), "--test-relay-qr"], input=b"0" * 64,
+                       creationflags=PROCESS_FLAGS, check=True, timeout=10)
         if WINDOWS:
             assert (BUNDLE / "wsl" / "cloudflared_quick_tunnel_relay.py").is_file()
         else:
@@ -214,6 +290,7 @@ def main() -> int:
         item("Copy browser terminal link", lambda: pyperclip.copy(tray.link), enabled=lambda _: bool(tray.link)),
         item(lambda _: "Copy Relay key" if tray.relay_key else "Copy endpoint",
              lambda: pyperclip.copy(tray.relay_key or tray.endpoint), enabled=lambda _: bool(tray.endpoint)),
+        item("Show QR", tray.show_relay_qr, enabled=lambda _: bool(tray.relay_key) and not tray.busy),
         item("Open TTY", lambda: webbrowser.open(SITE)),
         item("Stop tunnel", tray.stop, enabled=lambda _: bool(tray.process) or tray.busy),
         pystray.Menu.SEPARATOR,

@@ -16,6 +16,7 @@ from websockets.exceptions import InvalidStatusCode
 from websockets.legacy.client import connect
 
 from test_gateway import NoiseClient, gateway, reference_initiator
+from cloudflared_quick_tunnel_qr import relay_qr_png
 from cloudflared_quick_tunnel_relay import encode_relay_key, load_identity, publish_relay
 
 RELAY = os.environ.get("TTY_RELAY_TEST_URL")
@@ -23,6 +24,13 @@ ORIGIN = "https://tty.pointblankllc.com"
 
 
 class RelayIdentityTests(unittest.TestCase):
+    def test_relay_qr_accepts_only_a_raw_key(self):
+        with tempfile.TemporaryDirectory() as directory:
+            identity = load_identity(Path(directory) / "identity")
+            self.assertTrue(relay_qr_png(encode_relay_key(identity.token)).startswith(b"\x89PNG\r\n\x1a\n"))
+            with self.assertRaises(ValueError):
+                relay_qr_png(identity.link)
+
     def test_restart_reuses_identity_and_cycle_revokes_it(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "relay-identity"

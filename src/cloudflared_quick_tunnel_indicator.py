@@ -23,7 +23,11 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("AyatanaAppIndicator3", "0.1")
 gi.require_version("Notify", "0.7")
 from gi.repository import AyatanaAppIndicator3 as AppIndicator  # noqa: E402
-from gi.repository import Gdk, GLib, Gtk, Notify  # noqa: E402
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Notify  # noqa: E402
+
+# Installed helpers live beside the gateway under the same installation prefix.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "libexec"))
+from cloudflared_quick_tunnel_qr import relay_qr_png  # noqa: E402
 
 
 SOCKET_PATH = Path("/run/cloudflared-quick-tunnel/control.sock")
@@ -118,6 +122,7 @@ class TunnelIndicator:
         self.endpoint: str | None = None
         self.browser_url: str | None = None
         self.relay_key: str | None = None
+        self.relay_qr_dialog: Gtk.Dialog | None = None
         self.xwayland_display: Gdk.Display | None = None
         self.copy_pending = False
         self.current_port = 22
@@ -148,6 +153,11 @@ class TunnelIndicator:
         self.copy_item.connect("activate", self.copy_endpoint)
         self.copy_item.set_sensitive(False)
         self.menu.append(self.copy_item)
+
+        self.show_qr_item = Gtk.MenuItem(label="Show QR")
+        self.show_qr_item.connect("activate", self.show_relay_qr)
+        self.show_qr_item.set_sensitive(False)
+        self.menu.append(self.show_qr_item)
 
         self.copy_browser_item = Gtk.MenuItem(label="Copy browser terminal link")
         self.copy_browser_item.connect("activate", self.copy_browser_link)
@@ -299,6 +309,7 @@ class TunnelIndicator:
 
     def set_busy(self, message: str) -> None:
         self.busy = True
+        self.close_relay_qr()
         self.status_item.set_label(message)
         self.set_tunnel_icon("network-transmit-receive-symbolic", message)
         self.ssh_item.set_sensitive(False)
@@ -309,6 +320,7 @@ class TunnelIndicator:
         self.stop_item.set_sensitive(False)
         self.refresh_item.set_sensitive(False)
         self.copy_item.set_sensitive(False)
+        self.show_qr_item.set_sensitive(False)
         self.copy_browser_item.set_sensitive(False)
         self.sessions_item.set_sensitive(False)
 
@@ -503,6 +515,39 @@ class TunnelIndicator:
         if self.browser_url:
             self.copy_text(self.browser_url, "Browser terminal link copied", "Paste the link into the browser terminal page.")
 
+    def close_relay_qr(self) -> None:
+        if self.relay_qr_dialog:
+            self.relay_qr_dialog.destroy()
+            self.relay_qr_dialog = None
+
+    def show_relay_qr(self, _item: Gtk.MenuItem) -> None:
+        if not self.relay_key or self.busy:
+            return
+        if self.relay_qr_dialog:
+            self.relay_qr_dialog.present()
+            return
+        try:
+            png = GLib.Bytes.new(relay_qr_png(self.relay_key))
+        except ImportError:
+            self.notify("QR dependencies missing", "Run setup.sh from the source checkout to install QR support.",
+                        "dialog-error-symbolic")
+            return
+        image = GdkPixbuf.Pixbuf.new_from_stream(Gio.MemoryInputStream.new_from_bytes(png), None)
+        dialog = Gtk.Dialog(title="Relay key QR")
+        self.relay_qr_dialog = dialog
+        dialog.set_resizable(False)
+        dialog.set_position(Gtk.WindowPosition.CENTER)
+        dialog.add_button("Close", Gtk.ResponseType.CLOSE)
+        dialog.set_default_response(Gtk.ResponseType.CLOSE)
+        dialog.connect("response", lambda *_: self.close_relay_qr())
+        box = dialog.get_content_area()
+        box.set_border_width(14)
+        box.set_spacing(10)
+        box.add(Gtk.Label(label="Open TTY and select Scan QR."))
+        box.add(Gtk.Image.new_from_pixbuf(image))
+        dialog.show_all()
+        dialog.present()
+
     def copy_text(self, text: str, title: str, message: str) -> None:
         if self.copy_pending:
             return
@@ -564,6 +609,8 @@ class TunnelIndicator:
             self.current_port = port
         self.endpoint = endpoint
         self.browser_url = response.get("browser_url")
+        if self.relay_key != response.get("relay_key"):
+            self.close_relay_qr()
         self.relay_key = response.get("relay_key")
         self.last_state = state
 
@@ -588,6 +635,7 @@ class TunnelIndicator:
 
         self.copy_item.set_label("Copy Relay key" if self.relay_key else "Copy endpoint")
         self.copy_item.set_sensitive(ready)
+        self.show_qr_item.set_sensitive(ready and bool(self.relay_key))
         self.copy_browser_item.set_sensitive(ready and bool(self.browser_url))
         self.update_browser_sessions(response.get("browser_sessions", []), ready and browser_mode)
         self.stop_item.set_sensitive(state in {"ready", "starting", "error"})
@@ -602,10 +650,12 @@ class TunnelIndicator:
         self.endpoint = None
         self.browser_url = None
         self.relay_key = None
+        self.close_relay_qr()
         self.last_state = "unavailable"
         self.status_item.set_label(error)
         self.set_tunnel_icon("dialog-error-symbolic", "Quick Tunnel unavailable")
         self.copy_item.set_sensitive(False)
+        self.show_qr_item.set_sensitive(False)
         self.copy_browser_item.set_sensitive(False)
         self.update_browser_sessions([], False)
         self.stop_item.set_sensitive(False)

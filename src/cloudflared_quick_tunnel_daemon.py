@@ -31,7 +31,7 @@ from typing import Any
 from cloudflared_quick_tunnel_relay import RELAY_MODE, TTY_SITE, RelayIdentity, encode_relay_key, load_identity
 
 
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 SOCKET_PATH = Path("/run/cloudflared-quick-tunnel/control.sock")
 STATE_DIRECTORY = Path("/var/lib/cloudflared-quick-tunnel")
 EXECUTABLE_PATH = "/usr/local/bin:/usr/bin:/bin"

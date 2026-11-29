@@ -165,6 +165,8 @@ Then point the application at `localhost:9000`.
 
 Start **Relay terminal** in the tray or run `cloudflared-quick-tunnelctl start --relay` on Linux. In v2.2.0 or later, choose **Copy Relay key** and paste the 64-character key by itself into the first field on [TTY](https://tty.pointblankllc.com/). Sign in with an SSH account allowed by the machine. You can also use **Copy browser terminal link**, which works with tray v2.1.0 and later. macOS and Windows use the same tray actions. Windows hosts the SSH terminal inside its configured WSL distribution.
 
+In v2.3.0 or later, choose **Show QR** while Relay terminal is running. On the second device, open TTY, select **Scan QR** next to the connection field, and point the camera at the tray. The QR contains the raw Relay key. The tray generates it locally. If you upgraded a Linux source install and it reports missing QR dependencies, run `setup.sh` from the updated checkout.
+
 ```sh
 cloudflared-quick-tunnelctl start --relay
 cloudflared-quick-tunnelctl cycle --relay
