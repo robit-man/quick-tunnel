@@ -28,10 +28,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from cloudflared_quick_tunnel_relay import RELAY_MODE, TTY_SITE, RelayIdentity, load_identity
+from cloudflared_quick_tunnel_relay import RELAY_MODE, TTY_SITE, RelayIdentity, encode_relay_key, load_identity
 
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 SOCKET_PATH = Path("/run/cloudflared-quick-tunnel/control.sock")
 STATE_DIRECTORY = Path("/var/lib/cloudflared-quick-tunnel")
 EXECUTABLE_PATH = "/usr/local/bin:/usr/bin:/bin"
@@ -139,6 +139,7 @@ class TunnelSession:
             "endpoint": self.endpoint,
             "endpoint_url": endpoint_url,
             "browser_url": browser_url if self.state == "ready" else None,
+            "relay_key": encode_relay_key(self.token) if self.state == "ready" and self.relay_link and self.token else None,
             "browser_sessions": browser_sessions or [],
             "pid": pid,
             "started_at": self.started_at,

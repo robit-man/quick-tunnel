@@ -12,9 +12,10 @@ import threading
 import webbrowser
 from pathlib import Path
 
+from cloudflared_quick_tunnel_relay import encode_relay_key
 
 SITE = "https://tty.pointblankllc.com/"
-RELAY_LINK = re.compile(r"https://tty\.pointblankllc\.com/#tty=v3\.([a-f0-9]{64})\.[A-Za-z0-9_-]{43}")
+RELAY_LINK = re.compile(r"https://tty\.pointblankllc\.com/#tty=v3\.([a-f0-9]{64})\.([A-Za-z0-9_-]{43})")
 ENDPOINT = re.compile(r"https://([a-z0-9-]+\.trycloudflare\.com)\b", re.IGNORECASE)
 BUNDLE = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
 WINDOWS = sys.platform == "win32"
@@ -64,6 +65,7 @@ class Tray:
         self.process = None
         self.endpoint = ""
         self.link = ""
+        self.relay_key = ""
         self.busy = False
 
     def update(self, title: str) -> None:
@@ -128,6 +130,7 @@ class Tray:
                             return
                         self.endpoint = relay[1]
                         self.link = relay[0]
+                        self.relay_key = encode_relay_key(relay[2])
                         self.busy = False
                         ready.set()
                         self.update("Relay terminal " + self.endpoint[:8])
@@ -158,7 +161,7 @@ class Tray:
 
     def stop_locked(self) -> None:
         process, self.process = self.process, None
-        self.endpoint = self.link = ""
+        self.endpoint = self.link = self.relay_key = ""
         if process is not None:
             stop_process(process)
 
@@ -209,7 +212,8 @@ def main() -> int:
         item("Cycle Relay address", lambda: tray.start(True, relay=True, cycle=True), enabled=lambda _: not tray.busy),
         item("Start / cycle SSH tunnel (port 22)", lambda: tray.start(False), enabled=lambda _: not tray.busy),
         item("Copy browser terminal link", lambda: pyperclip.copy(tray.link), enabled=lambda _: bool(tray.link)),
-        item("Copy endpoint", lambda: pyperclip.copy(tray.endpoint), enabled=lambda _: bool(tray.endpoint)),
+        item(lambda _: "Copy Relay key" if tray.relay_key else "Copy endpoint",
+             lambda: pyperclip.copy(tray.relay_key or tray.endpoint), enabled=lambda _: bool(tray.endpoint)),
         item("Open TTY", lambda: webbrowser.open(SITE)),
         item("Stop tunnel", tray.stop, enabled=lambda _: bool(tray.process) or tray.busy),
         pystray.Menu.SEPARATOR,

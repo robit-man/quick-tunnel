@@ -163,7 +163,7 @@ Then point the application at `localhost:9000`.
 
 ## TTY Relay
 
-Relay mode is available in tray v2.1.0 and later. Start **Relay terminal** in the tray or run `cloudflared-quick-tunnelctl start --relay` on Linux. Copy the full machine link from **Copy browser terminal link**, open it in [TTY](https://tty.pointblankllc.com/), and sign in with an SSH account allowed by that machine. macOS and Windows use the same tray actions. Windows hosts the SSH terminal inside its configured WSL distribution.
+Start **Relay terminal** in the tray or run `cloudflared-quick-tunnelctl start --relay` on Linux. In v2.2.0 or later, choose **Copy Relay key** and paste the 64-character key by itself into the first field on [TTY](https://tty.pointblankllc.com/). Sign in with an SSH account allowed by the machine. You can also use **Copy browser terminal link**, which works with tray v2.1.0 and later. macOS and Windows use the same tray actions. Windows hosts the SSH terminal inside its configured WSL distribution.
 
 ```sh
 cloudflared-quick-tunnelctl start --relay
@@ -171,7 +171,7 @@ cloudflared-quick-tunnelctl cycle --relay
 cloudflared-quick-tunnelctl stop
 ```
 
-The machine link stays the same across stop and start, network changes, and reinstalls that keep the private state. **Cycle Relay address** generates a new address and access secret, closes the active connections, and retires the old link. Stop takes the machine offline and keeps its current address for the next start. The relay connects while the tray's gateway is running.
+The key and link stay the same across stop and start, network changes, and reinstalls that keep the private state. **Cycle Relay address** generates a new address and key, closes active connections, and retires the old key and link. Stop takes the machine offline and keeps its identity for the next start. Share keys and links through a trusted channel. They grant access to the machine’s SSH login prompt.
 
 A random 256-bit identity is stored per local user. Linux's broker keeps it in a private state directory keyed by Unix UID. The desktop gateway stores it under the user's `~/.local/state/pointblank-tty` directory. Distinct derived keys handle host registration and end-to-end Noise authentication. The public room address is a hash of the registration key. The link contains a separate secret and should be shared like a password.
 

@@ -117,6 +117,7 @@ class TunnelIndicator:
         Notify.init(APP_ID)
         self.endpoint: str | None = None
         self.browser_url: str | None = None
+        self.relay_key: str | None = None
         self.xwayland_display: Gdk.Display | None = None
         self.copy_pending = False
         self.current_port = 22
@@ -482,7 +483,9 @@ class TunnelIndicator:
     def tunnel_started(self, response: dict[str, Any]) -> None:
         endpoint = response.get("endpoint")
         port = response.get("port")
-        if response.get("browser_url"):
+        if response.get("relay_key"):
+            self.notify("Relay terminal ready", "Use Copy Relay key and paste it into TTY.")
+        elif response.get("browser_url"):
             self.notify("Browser terminal ready", "Use Copy browser terminal link from the tray menu.")
         elif endpoint:
             self.notify(
@@ -491,7 +494,9 @@ class TunnelIndicator:
             )
 
     def copy_endpoint(self, _item: Gtk.MenuItem) -> None:
-        if self.endpoint:
+        if self.relay_key:
+            self.copy_text(self.relay_key, "Relay key copied", "Paste the key into TTY’s terminal link field.")
+        elif self.endpoint:
             self.copy_text(self.endpoint, "Endpoint copied", self.endpoint)
 
     def copy_browser_link(self, _item: Gtk.MenuItem) -> None:
@@ -559,6 +564,7 @@ class TunnelIndicator:
             self.current_port = port
         self.endpoint = endpoint
         self.browser_url = response.get("browser_url")
+        self.relay_key = response.get("relay_key")
         self.last_state = state
 
         ready = state == "ready" and bool(endpoint)
@@ -580,6 +586,7 @@ class TunnelIndicator:
             self.status_item.set_label("No tunnel for this user")
             self.set_tunnel_icon("network-offline-symbolic", "Quick Tunnel stopped")
 
+        self.copy_item.set_label("Copy Relay key" if self.relay_key else "Copy endpoint")
         self.copy_item.set_sensitive(ready)
         self.copy_browser_item.set_sensitive(ready and bool(self.browser_url))
         self.update_browser_sessions(response.get("browser_sessions", []), ready and browser_mode)
@@ -594,6 +601,7 @@ class TunnelIndicator:
     def apply_error(self, error: str) -> None:
         self.endpoint = None
         self.browser_url = None
+        self.relay_key = None
         self.last_state = "unavailable"
         self.status_item.set_label(error)
         self.set_tunnel_icon("dialog-error-symbolic", "Quick Tunnel unavailable")

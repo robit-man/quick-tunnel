@@ -24,6 +24,10 @@ MAX_CLIENTS = 8
 CLIENT_ID = re.compile(r"[0-9a-f]{32}")
 
 
+def encode_relay_key(token: str) -> str:
+    return base64.urlsafe_b64decode(token + "=").hex()
+
+
 @dataclass(frozen=True)
 class RelayIdentity:
     seed: bytes = field(repr=False)
@@ -46,6 +50,10 @@ class RelayIdentity:
     @property
     def admission(self) -> str:
         return hashlib.sha256(("tty-relay-admission-v1:" + self.token).encode("ascii")).hexdigest()
+
+    @property
+    def lookup(self) -> str:
+        return hashlib.sha256(("tty-relay-lookup-v1:" + self.token).encode("ascii")).hexdigest()
 
     @property
     def link(self) -> str:
@@ -156,7 +164,11 @@ async def publish_relay(port: int, identity: RelayIdentity, *, on_ready, relay_u
     from websockets.exceptions import WebSocketException
     from websockets.legacy.client import connect
 
-    headers = {"X-TTY-Registration": identity.registration, "X-TTY-Admission": identity.admission}
+    headers = {
+        "X-TTY-Registration": identity.registration,
+        "X-TTY-Admission": identity.admission,
+        "X-TTY-Lookup": identity.lookup,
+    }
     delay = 1
     announced = False
     while True:

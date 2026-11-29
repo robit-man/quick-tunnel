@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import tempfile
@@ -8,12 +9,14 @@ import unittest
 from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 from websockets.exceptions import InvalidStatusCode
 from websockets.legacy.client import connect
 
 from test_gateway import NoiseClient, gateway, reference_initiator
-from cloudflared_quick_tunnel_relay import load_identity, publish_relay
+from cloudflared_quick_tunnel_relay import encode_relay_key, load_identity, publish_relay
 
 RELAY = os.environ.get("TTY_RELAY_TEST_URL")
 ORIGIN = "https://tty.pointblankllc.com"
@@ -25,11 +28,16 @@ class RelayIdentityTests(unittest.TestCase):
             path = Path(directory) / "relay-identity"
             initial = load_identity(path)
             self.assertEqual(load_identity(path).link, initial.link)
+            raw = encode_relay_key(initial.token)
+            self.assertEqual(len(raw), 64)
+            self.assertNotEqual(raw, initial.address)
+            self.assertEqual(base64.urlsafe_b64encode(bytes.fromhex(raw)).decode().rstrip("="), initial.token)
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
             self.assertNotIn(initial.registration, initial.link)
             rotated = load_identity(path, rotate=True)
             self.assertNotEqual(rotated.address, initial.address)
             self.assertNotEqual(rotated.token, initial.token)
+            self.assertNotEqual(rotated.lookup, initial.lookup)
             self.assertEqual(load_identity(path).link, rotated.link)
 
     def test_rejects_a_nonprivate_identity(self):
@@ -78,6 +86,50 @@ class RelayIntegrationTests(unittest.IsolatedAsyncioTestCase):
             async with connect(url, **kwargs):
                 self.fail("Unauthorized relay request upgraded")
         self.assertEqual(error.exception.status_code, status)
+
+    async def resolve(self, lookup, origin=ORIGIN, method="GET"):
+        url = ("https://" if RELAY.startswith("wss://") else "http://") + RELAY.split("://", 1)[1] + "/v1/resolve"
+        headers = {"Origin": origin, "User-Agent": "TTY-Relay-Integration-Test/1"}
+        if method == "OPTIONS":
+            headers.update({"Access-Control-Request-Method": "GET", "Access-Control-Request-Headers": "x-tty-lookup"})
+        else:
+            headers["X-TTY-Lookup"] = lookup
+
+        def request():
+            try:
+                with urlopen(Request(url, headers=headers, method=method), timeout=5) as response:
+                    return response.status, response.headers, response.read().decode()
+            except HTTPError as error:
+                with error:
+                    return error.code, error.headers, error.read().decode()
+
+        return await asyncio.to_thread(request)
+
+    async def test_key_discovery_requires_origin_and_retains_first_owner(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            host = load_identity(root / "owner")
+            other = load_identity(root / "other")
+            self.assertEqual((await self.resolve(host.lookup))[0], 404)
+            self.assertEqual((await self.resolve("invalid"))[0], 400)
+            status, headers, _ = await self.resolve(host.lookup, method="OPTIONS")
+            self.assertEqual(status, 204)
+            self.assertEqual(headers["Access-Control-Allow-Origin"], ORIGIN)
+            self.assertIn("x-tty-lookup", headers["Access-Control-Allow-Headers"].lower())
+            async with self.host(host, root):
+                status, headers, address = await self.resolve(host.lookup)
+                self.assertEqual(status, 200)
+                self.assertEqual(headers["Cache-Control"], "no-store")
+                self.assertEqual(address, host.address)
+                self.assertEqual((await self.resolve(host.lookup, "https://invalid.example"))[0], 403)
+                self.assertEqual((await self.resolve(host.address))[0], 404)
+            await self.assert_denied(
+                f"{RELAY}/v1/host/{other.address}", 403,
+                extra_headers={"X-TTY-Registration": other.registration, "X-TTY-Admission": other.admission,
+                               "X-TTY-Lookup": host.lookup},
+            )
+            async with self.host(host, root):
+                self.assertEqual((await self.resolve(host.lookup))[2], host.address)
 
     async def test_routed_terminal_registration_and_rotation(self):
         with tempfile.TemporaryDirectory() as directory:
