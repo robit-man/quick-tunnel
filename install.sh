@@ -20,6 +20,22 @@ for executable in cloudflared /usr/bin/python3 /usr/bin/ssh setpriv systemctl fl
     fi
 done
 
+# Source updates run this installer directly. Resolve new QR dependencies before stopping the broker.
+if ! /usr/bin/python3 -I -c 'from qrcode.image.pil import PilImage' 2>/dev/null; then
+    echo "Installing Relay QR dependencies…"
+    if command -v apt-get >/dev/null 2>&1; then
+        if ! env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-qrcode python3-pil; then
+            apt-get update
+            env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-qrcode python3-pil
+        fi
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y python3-qrcode python3-pillow
+    elif command -v pacman >/dev/null 2>&1; then
+        pacman -S --needed --noconfirm python-qrcode python-pillow
+    fi
+    /usr/bin/python3 -I -c 'from qrcode.image.pil import PilImage' || exit 1
+fi
+
 /usr/bin/python3 -I - "$project_dir" <<'PY'
 import sys
 from pathlib import Path
@@ -47,7 +63,7 @@ try:
 except (ImportError, ValueError) as exc:
     sys.exit(f"Could not load GTK or AppIndicator bindings ({exc}). Run ./setup.sh to install dependencies.")
 
-for component in ("daemon", "gateway", "noise", "terminal", "qtty", "qtty_holder", "ctl", "indicator", "update", "qr"):
+for component in ("daemon", "gateway", "noise", "terminal", "qtty", "qtty_holder", "ctl", "indicator", "update", "qr", "relay_settings"):
     path = Path(sys.argv[1], "src", f"cloudflared_quick_tunnel_{component}.py")
     compile(path.read_bytes(), str(path), "exec")
 PY
@@ -191,6 +207,7 @@ cat > "$manifest" <<'FILES'
 0644 src/cloudflared_quick_tunnel_terminal.py /usr/local/libexec/cloudflared_quick_tunnel_terminal.py
 0644 src/cloudflared_quick_tunnel_noise.py /usr/local/libexec/cloudflared_quick_tunnel_noise.py
 0644 src/cloudflared_quick_tunnel_relay.py /usr/local/libexec/cloudflared_quick_tunnel_relay.py
+0644 src/cloudflared_quick_tunnel_relay_settings.py /usr/local/libexec/cloudflared_quick_tunnel_relay_settings.py
 0644 src/cloudflared_quick_tunnel_qr.py /usr/local/libexec/cloudflared_quick_tunnel_qr.py
 0644 src/cloudflared_quick_tunnel_qtty_holder.py /usr/local/libexec/cloudflared_quick_tunnel_qtty_holder.py
 0755 src/cloudflared_quick_tunnel_update.py /usr/local/libexec/cloudflared-quick-tunnel-update
@@ -240,6 +257,8 @@ done
 if systemctl is-active --quiet "$broker"; then
     broker_was_active=true
 fi
+
+/usr/bin/python3 -I "$project_dir/src/cloudflared_quick_tunnel_relay_settings.py"
 
 retiring=true
 for uid in $managers; do

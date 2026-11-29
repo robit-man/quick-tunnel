@@ -14,6 +14,7 @@ OutputDir=..\release
 OutputBaseFilename=quick-tunnel-tray-windows-amd64
 SolidCompression=yes
 UninstallDisplayIcon={app}\QuickTunnelTray.exe
+RestartApplications=no
 
 [Files]
 Source: "..\dist\QuickTunnelTray\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -21,5 +22,30 @@ Source: "..\dist\QuickTunnelTray\*"; DestDir: "{app}"; Flags: ignoreversion recu
 [Icons]
 Name: "{group}\Cloudflare Quick Tunnel Tray"; Filename: "{app}\QuickTunnelTray.exe"
 
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "CloudflareQuickTunnelTray"; ValueData: """{app}\QuickTunnelTray.exe"" --login"; Check: FirstInstall
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "CloudflareQuickTunnelTray"; Flags: uninsdeletevalue
+
 [Run]
-Filename: "{app}\QuickTunnelTray.exe"; Description: "Open Cloudflare Quick Tunnel Tray"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\QuickTunnelTray.exe"; Parameters: "--after-update"; Flags: nowait runasoriginaluser; Check: IsUpgrade
+Filename: "{app}\QuickTunnelTray.exe"; Description: "Open Cloudflare Quick Tunnel Tray"; Flags: nowait postinstall skipifsilent; Check: FirstInstall
+
+[Code]
+var
+  ExistingInstall: Boolean;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  ExistingInstall := FileExists(ExpandConstant('{app}\QuickTunnelTray.exe'));
+  Result := '';
+end;
+
+function FirstInstall: Boolean;
+begin
+  Result := not ExistingInstall;
+end;
+
+function IsUpgrade: Boolean;
+begin
+  Result := ExistingInstall;
+end;

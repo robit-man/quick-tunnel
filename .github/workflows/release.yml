@@ -36,6 +36,7 @@ jobs:
           test -x package/usr/bin/cloudflared-quick-tunnel-indicator
           test -f package/usr/libexec/cloudflared_quick_tunnel_noise.py
           test -f package/usr/libexec/cloudflared_quick_tunnel_relay.py
+          test -f package/usr/libexec/cloudflared_quick_tunnel_relay_settings.py
           test -f package/usr/libexec/cloudflared_quick_tunnel_qr.py
           package/usr/bin/cloudflared-quick-tunnelctl start --help | grep -- --relay
       - uses: actions/upload-artifact@v4
@@ -121,6 +122,8 @@ jobs:
           $setup = Start-Process -FilePath release/quick-tunnel-tray-windows-amd64.exe -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-' -Wait -PassThru
           if ($setup.ExitCode) { exit $setup.ExitCode }
           $app = Join-Path $env:LOCALAPPDATA 'Programs\Cloudflare Quick Tunnel Tray\QuickTunnelTray.exe'
+          $startup = Get-ItemPropertyValue 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' CloudflareQuickTunnelTray
+          if ($startup -ne ('"{0}" --login' -f $app)) { throw 'Tray startup registration is missing or invalid' }
           $smoke = Start-Process -FilePath $app -ArgumentList '--self-test' -Wait -PassThru
           exit $smoke.ExitCode
       - uses: actions/upload-artifact@v4

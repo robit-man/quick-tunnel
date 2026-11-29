@@ -129,6 +129,8 @@ def restore_command(slot: dict) -> list[str] | None:
         return None
     runuser = shutil.which("runuser") or "/usr/sbin/runuser"
     if mode == "relay-tty":
+        if slot.get("relay_settings") is not None:
+            return None  # The updated broker applies the owner's restart preference.
         target = ["--relay"]
     elif mode == "browser-tty":
         target = ["--browser"]
@@ -145,7 +147,7 @@ def install_when_idle() -> None:
     Run by the automatic update timer. Installing restarts the broker, which
     ends tunnels and attached browser terminals, so a busy machine is left
     alone until the next check. Tunnels that were running come back in the
-    same mode afterwards, with a new address.
+    same mode afterwards. The broker decides whether to resume each Relay terminal.
     """
     revision = latest_revision()
     if revision == installed_revision():

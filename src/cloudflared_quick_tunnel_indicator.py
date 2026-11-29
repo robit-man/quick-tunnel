@@ -134,6 +134,7 @@ class TunnelIndicator:
         self.available_revision: str | None = None
         self.checking_update = False
         self.installing_update = False
+        self.syncing_relay_settings = False
 
         self.indicator = AppIndicator.Indicator.new(
             APP_ID,
@@ -195,6 +196,22 @@ class TunnelIndicator:
         self.refresh_item = Gtk.MenuItem(label="Refresh status")
         self.refresh_item.connect("activate", lambda _item: self.refresh())
         self.menu.append(self.refresh_item)
+
+        settings = Gtk.Menu()
+        self.relay_settings_items = {}
+        for key, label in (
+            ("start_at_boot", "Start Relay terminal at system startup"),
+            ("restart_after_update", "Restart Relay terminal after updates"),
+        ):
+            item = Gtk.CheckMenuItem(label=label)
+            item.set_active(True)
+            item.set_sensitive(False)
+            item.connect("toggled", self.set_relay_preference, key)
+            settings.append(item)
+            self.relay_settings_items[key] = item
+        settings_item = Gtk.MenuItem(label="Settings")
+        settings_item.set_submenu(settings)
+        self.menu.append(settings_item)
 
         self.menu.append(Gtk.SeparatorMenuItem())
         self.update_item = Gtk.MenuItem(label="Check for updates")
@@ -323,6 +340,8 @@ class TunnelIndicator:
         self.show_qr_item.set_sensitive(False)
         self.copy_browser_item.set_sensitive(False)
         self.sessions_item.set_sensitive(False)
+        for item in self.relay_settings_items.values():
+            item.set_sensitive(False)
 
     def run_request(
         self,
@@ -368,7 +387,16 @@ class TunnelIndicator:
         return False
 
     def refresh(self) -> None:
-        self.run_request({"action": "status"})
+        self.run_request({"action": "relay-settings"})
+
+    def set_relay_preference(self, item: Gtk.CheckMenuItem, key: str) -> None:
+        if self.syncing_relay_settings:
+            return
+        enabled = item.get_active()
+        self.syncing_relay_settings = True
+        item.set_active(not enabled)
+        self.syncing_relay_settings = False
+        self.run_request({"action": "relay-settings", "key": key, "enabled": enabled}, "Saving Relay settings…")
 
     def start_ssh(self, _item: Gtk.MenuItem) -> None:
         self.run_request(
@@ -613,6 +641,13 @@ class TunnelIndicator:
             self.close_relay_qr()
         self.relay_key = response.get("relay_key")
         self.last_state = state
+        settings = response.get("relay_settings") or {}
+        self.syncing_relay_settings = True
+        for key, item in self.relay_settings_items.items():
+            if key in settings:
+                item.set_active(settings[key])
+            item.set_sensitive(key in settings)
+        self.syncing_relay_settings = False
 
         ready = state == "ready" and bool(endpoint)
         if ready:
@@ -622,6 +657,9 @@ class TunnelIndicator:
             target = "Browser terminal" if browser_mode else f"localhost:{port}"
             self.status_item.set_label(f"{display_endpoint}  →  {target}")
             self.set_tunnel_icon("network-vpn-symbolic", "Quick Tunnel ready")
+        elif response.get("relay_starting") and self.relay_key is None:
+            self.status_item.set_label("Waiting to start Relay terminal…")
+            self.set_tunnel_icon("network-transmit-receive-symbolic", "Waiting to start Relay terminal")
         elif state == "starting":
             message = "Starting browser terminal…" if browser_mode else f"Starting tunnel to localhost:{port}…"
             self.status_item.set_label(message)
@@ -638,7 +676,7 @@ class TunnelIndicator:
         self.show_qr_item.set_sensitive(ready and bool(self.relay_key))
         self.copy_browser_item.set_sensitive(ready and bool(self.browser_url))
         self.update_browser_sessions(response.get("browser_sessions", []), ready and browser_mode)
-        self.stop_item.set_sensitive(state in {"ready", "starting", "error"})
+        self.stop_item.set_sensitive(state in {"ready", "starting", "error"} or bool(response.get("relay_starting")))
         self.ssh_item.set_sensitive(True)
         self.browser_item.set_sensitive(True)
         self.relay_item.set_sensitive(True)
@@ -651,6 +689,8 @@ class TunnelIndicator:
         self.browser_url = None
         self.relay_key = None
         self.close_relay_qr()
+        for item in self.relay_settings_items.values():
+            item.set_sensitive(False)
         self.last_state = "unavailable"
         self.status_item.set_label(error)
         self.set_tunnel_icon("dialog-error-symbolic", "Quick Tunnel unavailable")

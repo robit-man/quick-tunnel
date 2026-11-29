@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import os
+import plistlib
 import re
 import secrets
 import socket
@@ -11,10 +12,12 @@ import subprocess
 import sys
 import threading
 import webbrowser
+from dataclasses import replace
 from pathlib import Path
 
 from cloudflared_quick_tunnel_qr import relay_qr_png
 from cloudflared_quick_tunnel_relay import encode_relay_key
+from cloudflared_quick_tunnel_relay_settings import RelaySettings
 
 SITE = "https://tty.pointblankllc.com/"
 RELAY_LINK = re.compile(r"https://tty\.pointblankllc\.com/#tty=v3\.([a-f0-9]{64})\.([A-Za-z0-9_-]{43})")
@@ -24,10 +27,61 @@ WINDOWS = sys.platform == "win32"
 PROCESS_FLAGS = subprocess.CREATE_NO_WINDOW if WINDOWS else 0
 CLOUDFLARED = BUNDLE / ("cloudflared.exe" if WINDOWS else "cloudflared")
 WSL = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "wsl.exe"
+LOGIN_LABEL = "com.robitman.quicktunneltray"
 
 
 def desktop_launcher() -> list[str]:
     return [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, __file__]
+
+
+def settings_path() -> Path:
+    base = Path(os.environ["LOCALAPPDATA"]) if WINDOWS else Path.home() / "Library/Application Support"
+    return base / "Cloudflare Quick Tunnel Tray" / "relay-settings.json"
+
+
+def register_login(enabled: bool) -> None:
+    command = [*desktop_launcher(), "--login"]
+    if WINDOWS:
+        import winreg
+
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run") as key:
+            if enabled:
+                winreg.SetValueEx(key, "CloudflareQuickTunnelTray", 0, winreg.REG_SZ, subprocess.list2cmdline(command))
+            else:
+                try:
+                    winreg.DeleteValue(key, "CloudflareQuickTunnelTray")
+                except FileNotFoundError:
+                    pass
+    elif sys.platform == "darwin":
+        agent = Path.home() / "Library/LaunchAgents" / f"{LOGIN_LABEL}.plist"
+        if not enabled:
+            agent.unlink(missing_ok=True)
+            return
+        payload = plistlib.dumps({"Label": LOGIN_LABEL, "ProgramArguments": command, "RunAtLoad": True})
+        if not agent.exists() or agent.read_bytes() != payload:
+            agent.parent.mkdir(parents=True, exist_ok=True)
+            staged = agent.with_suffix(".tmp")
+            staged.write_bytes(payload)
+            staged.replace(agent)
+
+
+def lock_instance(path: Path):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock = path.with_suffix(".lock").open("a+b")
+    try:
+        if WINDOWS:
+            import msvcrt
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock.close()
+        return None
+    return lock
 
 
 def read_qr_key() -> str:
@@ -109,7 +163,7 @@ def stop_process(process: subprocess.Popen) -> None:
 
 
 class Tray:
-    def __init__(self, icon) -> None:
+    def __init__(self, icon, preferences: Path, settings: RelaySettings) -> None:
         self.icon = icon
         self.lock = threading.Lock()
         self.process = None
@@ -118,6 +172,31 @@ class Tray:
         self.link = ""
         self.relay_key = ""
         self.busy = False
+        self.preferences = preferences
+        self.settings = settings
+
+    def save_settings(self, settings: RelaySettings) -> None:
+        if self.settings != settings:
+            settings.write(self.preferences)
+            self.settings = settings
+
+    def remember_running(self, running: bool) -> None:
+        try:
+            self.save_settings(replace(self.settings, running=running))
+        except OSError:
+            self.update("Could not save Relay state")
+
+    def toggle_setting(self, key: str) -> None:
+        with self.lock:
+            settings = replace(self.settings, **{key: not getattr(self.settings, key)})
+            try:
+                if key == "start_at_boot":
+                    register_login(settings.start_at_boot)
+                self.save_settings(settings)
+            except OSError:
+                self.update("Could not save Relay settings")
+                return
+            self.icon.update_menu()
 
     def update(self, title: str) -> None:
         self.icon.title = title
@@ -133,6 +212,8 @@ class Tray:
     def run(self, browser: bool, relay: bool, cycle: bool) -> None:
         with self.lock:
             self.stop_locked()
+            if not relay:
+                self.remember_running(False)
             token = secrets.token_urlsafe(32) if browser and not relay else ""
             ready = threading.Event()
             try:
@@ -182,6 +263,7 @@ class Tray:
                         self.endpoint = relay[1]
                         self.link = relay[0]
                         self.relay_key = encode_relay_key(relay[2])
+                        self.remember_running(True)
                         self.busy = False
                         ready.set()
                         self.update("Relay terminal " + self.endpoint[:8])
@@ -240,11 +322,13 @@ class Tray:
     def stop(self) -> None:
         with self.lock:
             self.stop_locked()
+            self.remember_running(False)
             self.busy = False
             self.update("Quick Tunnel stopped")
 
     def quit(self) -> None:
-        self.stop()
+        with self.lock:
+            self.stop_locked()
         self.icon.stop()
 
 
@@ -255,10 +339,6 @@ def main() -> int:
         from cloudflared_quick_tunnel_gateway import main as gateway_main
 
         return gateway_main()
-
-    import pyperclip
-    import pystray
-    from PIL import Image, ImageDraw
 
     if sys.argv[1:] == ["--self-test"]:
         subprocess.run([*desktop_launcher(), "--test-relay-qr"], input=b"0" * 64,
@@ -272,13 +352,42 @@ def main() -> int:
             assert browser_command(relay=True)[-1] == "--relay-desktop"
         return subprocess.call([str(CLOUDFLARED), "--version"], creationflags=PROCESS_FLAGS)
 
+    preferences = settings_path()
+    instance = lock_instance(preferences)
+    if instance is None:
+        return 0
+    with instance:
+        return run_tray(preferences)
+
+
+def run_tray(preferences: Path) -> int:
+    import pyperclip
+    import pystray
+    from PIL import Image, ImageDraw
+
+    try:
+        saved = RelaySettings.read(preferences)
+        settings = (saved or RelaySettings()).for_desktop_start(
+            login=sys.argv[1:] == ["--login"], updated=sys.argv[1:] == ["--after-update"],
+        )
+        if settings != saved:
+            settings.write(preferences)
+    except (OSError, ValueError):
+        return 1
+
+    startup_message = "Quick Tunnel stopped"
+    try:
+        register_login(settings.start_at_boot)
+    except OSError:
+        startup_message = "Could not register tray at sign-in"
+
     image = Image.new("RGBA", (64, 64))
     draw = ImageDraw.Draw(image)
     draw.rounded_rectangle((3, 8, 61, 56), radius=8, fill=(24, 26, 28, 255), outline="white", width=3)
     draw.line([(15, 22), (25, 31), (15, 40)], fill="white", width=4)
     draw.line([(31, 40), (48, 40)], fill="white", width=4)
-    icon = pystray.Icon("cloudflared-quick-tunnel-tray", image, "Quick Tunnel stopped")
-    tray = Tray(icon)
+    icon = pystray.Icon("cloudflared-quick-tunnel-tray", image, startup_message)
+    tray = Tray(icon, preferences, settings)
     item = pystray.MenuItem
     icon.menu = pystray.Menu(
         item(lambda _: icon.title, lambda: None, enabled=False),
@@ -293,13 +402,25 @@ def main() -> int:
         item("Show QR", tray.show_relay_qr, enabled=lambda _: bool(tray.relay_key) and not tray.busy),
         item("Open TTY", lambda: webbrowser.open(SITE)),
         item("Stop tunnel", tray.stop, enabled=lambda _: bool(tray.process) or tray.busy),
+        item("Settings", pystray.Menu(
+            item("Start Relay terminal at system startup", lambda: tray.toggle_setting("start_at_boot"),
+                 checked=lambda _: tray.settings.start_at_boot, enabled=lambda _: not tray.busy),
+            item("Restart Relay terminal after updates", lambda: tray.toggle_setting("restart_after_update"),
+                 checked=lambda _: tray.settings.restart_after_update, enabled=lambda _: not tray.busy),
+        )),
         pystray.Menu.SEPARATOR,
         item("Quit", tray.quit),
     )
+    def setup(icon) -> None:
+        icon.visible = True
+        if settings.running:
+            tray.start(True, relay=True)
+
     try:
-        icon.run()
+        icon.run(setup)
     finally:
-        tray.stop_locked()
+        with tray.lock:
+            tray.stop_locked()
     return 0
 
 

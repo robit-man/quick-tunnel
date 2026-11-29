@@ -15,6 +15,7 @@ rm -f \
     /usr/local/libexec/cloudflared-quick-tunnel-daemon \
     /usr/local/libexec/cloudflared_quick_tunnel_gateway.py \
     /usr/local/libexec/cloudflared_quick_tunnel_relay.py \
+    /usr/local/libexec/cloudflared_quick_tunnel_relay_settings.py \
     /usr/local/libexec/cloudflared_quick_tunnel_qr.py \
     /usr/local/libexec/cloudflared_quick_tunnel_noise.py \
     /usr/local/libexec/cloudflared_quick_tunnel_terminal.py \

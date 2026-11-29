@@ -12,6 +12,9 @@ if [ "${1:-}" = configure ]; then
     fi
     deb-systemd-helper --user enable "$tray" >/dev/null
     if [ -d /run/systemd/system ]; then
+        if [ -n "${2:-}" ]; then
+            /usr/bin/python3 -I /usr/libexec/cloudflared_quick_tunnel_relay_settings.py
+        fi
         systemctl daemon-reload
         if [ -n "${2:-}" ]; then
             deb-systemd-invoke try-restart "$broker"

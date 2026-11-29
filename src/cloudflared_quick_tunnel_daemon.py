@@ -23,15 +23,17 @@ import struct
 import subprocess
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from cloudflared_quick_tunnel_relay import RELAY_MODE, TTY_SITE, RelayIdentity, encode_relay_key, load_identity
+from cloudflared_quick_tunnel_relay_settings import (
+    RELAY_SETTINGS, VERSION, RelaySettings, linux_boot_id, linux_settings_path,
+)
 
 
-VERSION = "2.3.0"
 SOCKET_PATH = Path("/run/cloudflared-quick-tunnel/control.sock")
 STATE_DIRECTORY = Path("/var/lib/cloudflared-quick-tunnel")
 EXECUTABLE_PATH = "/usr/local/bin:/usr/bin:/bin"
@@ -48,6 +50,7 @@ SESSION_ID_RE = re.compile(r"[0-9a-f]{32}")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 MAX_REQUEST = 16 * 1024
 START_TIMEOUT = 40.0
+BOOT_ID = linux_boot_id()
 
 
 LOG = logging.getLogger("cloudflared-quick-tunnel")
@@ -109,9 +112,44 @@ class TunnelSession:
         default_factory=lambda: collections.deque(maxlen=60)
     )
     lock: threading.RLock = field(default_factory=threading.RLock)
+    relay_settings: RelaySettings | None = None
+    relay_starting: bool = False
 
     def __post_init__(self) -> None:
         self.changed = threading.Condition(self.lock)
+
+    def save_relay_settings(self, settings: RelaySettings) -> None:
+        if settings != self.relay_settings:
+            settings.write(linux_settings_path(self.uid, STATE_DIRECTORY))
+            self.relay_settings = settings
+
+    def record_relay_running(self, running: bool) -> None:
+        if running or self.relay_settings:
+            settings = self.relay_settings or RelaySettings(owner=self.username)
+            self.save_relay_settings(replace(settings, running=running, launch_stamp=BOOT_ID))
+
+    def queue_relay_start(self) -> None:
+        if self.relay_settings is None or not self.relay_settings.running or self.relay_starting:
+            return
+        self.relay_starting = True
+        threading.Thread(target=self.start_relay_when_ready, name=f"relay-autostart-{self.uid}", daemon=True).start()
+
+    def start_relay_when_ready(self) -> None:
+        try:
+            while not STOP_EVENT.is_set():
+                with self.lock:
+                    self._notice_exit_locked()
+                    if self.relay_settings is None or not self.relay_settings.running or self.state in {"ready", "starting"}:
+                        return
+                    try:
+                        self.start(22, False, RELAY_MODE)
+                        return
+                    except RequestError as exc:
+                        LOG.debug("Waiting to start TTY Relay uid=%s: %s", self.uid, exc)
+                STOP_EVENT.wait(5)
+        finally:
+            with self.lock:
+                self.relay_starting = False
 
     def status(self) -> dict[str, Any]:
         with self.lock:
@@ -140,11 +178,16 @@ class TunnelSession:
             "endpoint_url": endpoint_url,
             "browser_url": browser_url if self.state == "ready" else None,
             "relay_key": encode_relay_key(self.token) if self.state == "ready" and self.relay_link and self.token else None,
+            "relay_settings": self.relay_preferences(),
+            "relay_starting": self.relay_starting,
             "browser_sessions": browser_sessions or [],
             "pid": pid,
             "started_at": self.started_at,
             "last_error": self.last_error,
         }
+
+    def relay_preferences(self) -> dict[str, bool] | None:
+        return {key: getattr(self.relay_settings, key) for key in RELAY_SETTINGS} if self.relay_settings else None
 
     def start(self, port: int, force: bool, mode: str = NATIVE_MODE) -> dict[str, Any]:
         with self.changed:
@@ -455,9 +498,26 @@ class TunnelManager:
         with self.lock:
             session = self.sessions.get(uid)
             if session is None:
-                session = TunnelSession(uid, pw_entry.pw_gid, pw_entry.pw_name)
+                settings = RelaySettings.read(linux_settings_path(uid, STATE_DIRECTORY)) if uid else None
+                if settings and settings.owner != pw_entry.pw_name:
+                    settings = None
+                session = TunnelSession(uid, pw_entry.pw_gid, pw_entry.pw_name, relay_settings=settings)
                 self.sessions[uid] = session
             return session
+
+    def restore_relays(self) -> None:
+        for path in STATE_DIRECTORY.glob("relay-settings-*"):
+            uid = path.name.removeprefix("relay-settings-")
+            if not re.fullmatch(r"[1-9][0-9]*", uid):
+                continue
+            try:
+                session = self.session_for_peer(int(uid), 0)
+                with session.lock:
+                    if session.relay_settings:
+                        session.save_relay_settings(session.relay_settings.for_broker_start(BOOT_ID))
+                        session.queue_relay_start()
+            except (RequestError, OSError, ValueError) as exc:
+                LOG.warning("Could not restore Relay settings uid=%s: %s", uid, exc)
 
     def stop_all(self) -> None:
         with self.lock:
@@ -495,6 +555,25 @@ def handle_request(uid: int, gid: int, request: dict[str, Any]) -> dict[str, Any
         return {"ok": True, "slots": [session.status() for session in sessions]}
 
     session = MANAGER.session_for_peer(uid, gid)
+    if action == "relay-settings":
+        if not uid:
+            raise RequestError("Relay settings require a non-root Unix user")
+        key = request.get("key")
+        enabled = request.get("enabled")
+        if key is not None and (key not in RELAY_SETTINGS or type(enabled) is not bool):
+            raise RequestError("Invalid Relay preference")
+        with session.lock:
+            register = session.relay_settings is None
+            settings = session.relay_settings or RelaySettings(launch_stamp=BOOT_ID, owner=session.username)
+            if key is not None:
+                settings = replace(settings, **{key: enabled})
+            if register:
+                session._notice_exit_locked()
+                settings = replace(settings, running=settings.start_at_boot and session.state in {"stopped", "error"})
+            session.save_relay_settings(settings)
+            if register:
+                session.queue_relay_start()
+            return {"ok": True, **session.status()}
     if action == "status":
         return {"ok": True, **session.status()}
     if action == "end-session":
@@ -512,9 +591,19 @@ def handle_request(uid: int, gid: int, request: dict[str, Any]) -> dict[str, Any
                 raise RequestError("Browser terminal mode uses the local SSH service on port 22")
             default_port = (session.port or 22) if keep_current else 22
             port = validate_port(request.get("port", default_port))
-            return {"ok": True, **session.start(port, force=action == "cycle", mode=mode)}
+            status = session.start(port, force=action == "cycle", mode=mode)
+            if uid:
+                session.record_relay_running(mode == RELAY_MODE)
+                status["relay_settings"] = session.relay_preferences()
+            return {"ok": True, **status}
     if action == "stop":
-        return {"ok": True, **session.stop()}
+        with session.lock:
+            if uid:
+                session.record_relay_running(False)
+            return {"ok": True, **session.stop()}
+    if action == "tray-exit":
+        with session.lock:
+            return {"ok": True, **(session.status() if session.mode == RELAY_MODE else session.stop())}
     raise RequestError("Unknown action; use status, start, cycle, stop, end-session, or ping")
 
 
@@ -593,6 +682,7 @@ def main() -> int:
     signal.signal(signal.SIGINT, request_shutdown)
     LOG.info("broker ready version=%s socket=%s", VERSION, SOCKET_PATH)
     try:
+        MANAGER.restore_relays()
         while not STOP_EVENT.is_set():
             try:
                 connection, _ = listener.accept()

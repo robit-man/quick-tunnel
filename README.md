@@ -80,8 +80,8 @@ The tray checks this repository’s GitHub `main` branch at startup and every 30
 minutes. It shows an update icon when the GitHub commit differs from the
 installed revision. Open the tray and select **Install update**. The desktop
 may request administrator authorization through Polkit. The system update
-service downloads the exact GitHub commit, runs the installer, and restarts
-the broker and tray.
+service downloads the exact GitHub commit, installs any missing QR dependencies,
+and restarts the broker and tray.
 
 Select **Check for updates** for an immediate check. Installations from before
 this feature need one upgrade using the setup command above. If your desktop
@@ -96,8 +96,9 @@ A system timer checks GitHub 3 minutes after boot and every 5 minutes after
 that. When `main` has a new commit, it installs the update, unless a browser
 terminal is attached. Installing restarts the broker, which would end those
 terminals, so the timer waits and tries again on the next check. qtty sessions
-keep running through an update. Tunnels that were running start again in the
-same mode and port as their owner, with a new address that the tray shows.
+keep running through an update. The broker resumes a running Relay terminal
+with its existing key if **Restart Relay terminal after updates** is on. The
+source updater also restores running Quick Tunnels in their previous mode and port.
 
 The timer is enabled on a first install, and later installs keep your choice.
 Turn it off or back on with:
@@ -165,7 +166,14 @@ Then point the application at `localhost:9000`.
 
 Start **Relay terminal** in the tray or run `cloudflared-quick-tunnelctl start --relay` on Linux. In v2.2.0 or later, choose **Copy Relay key** and paste the 64-character key by itself into the first field on [TTY](https://tty.pointblankllc.com/). Sign in with an SSH account allowed by the machine. You can also use **Copy browser terminal link**, which works with tray v2.1.0 and later. macOS and Windows use the same tray actions. Windows hosts the SSH terminal inside its configured WSL distribution.
 
-In v2.3.0 or later, choose **Show QR** while Relay terminal is running. On the second device, open TTY, select **Scan QR** next to the connection field, and point the camera at the tray. The QR contains the raw Relay key. The tray generates it locally. If you upgraded a Linux source install and it reports missing QR dependencies, run `setup.sh` from the updated checkout.
+In v2.3.0 or later, choose **Show QR** while Relay terminal is running. On the second device, open TTY, select **Scan QR** next to the connection field, and point the camera at the tray. The QR contains the raw Relay key. The tray generates it locally.
+
+Starting with v2.4.0, the tray’s **Settings** menu has two independently saved options, both enabled by default.
+
+- **Start Relay terminal at system startup** starts Relay during Linux boot for accounts that have opened the tray or used Relay. Windows and macOS start it after sign-in. Open the installed Mac app once to register it for sign-in. The local SSH server must be available. On Windows the SSH server runs in the default WSL distribution.
+- **Restart Relay terminal after updates** resumes a running Relay using the same key. Linux resumes it when the broker restarts, and the Windows installer reopens the updated tray. On macOS, open the updated app after replacing it from the disk image.
+
+**Stop tunnel** keeps Relay stopped for the current boot and through updates. Turn off **Start Relay terminal at system startup** to keep it off at the next boot or sign-in, too. A Linux Relay can stay running after closing the tray.
 
 ```sh
 cloudflared-quick-tunnelctl start --relay

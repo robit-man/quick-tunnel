@@ -63,7 +63,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_json_option(parser)
     subparsers = parser.add_subparsers(dest="action", required=True)
 
-    for action in ("status", "stop", "ping"):
+    for action in ("status", "stop", "ping", "tray-exit"):
         command = subparsers.add_parser(action)
         add_json_option(command, suppress_default=True)
 
