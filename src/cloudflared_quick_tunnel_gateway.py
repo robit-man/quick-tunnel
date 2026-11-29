@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import logging
 import os
@@ -27,6 +28,7 @@ from websockets.legacy.server import WebSocketServerProtocol, serve
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cloudflared_quick_tunnel_relay import RelayIdentity, load_identity, publish_relay  # noqa: E402
 from cloudflared_quick_tunnel_noise import MAX_MESSAGE, SecureSocket, SecureTransportError, respond  # noqa: E402
+from cloudflared_quick_tunnel_files import FileError, serve_files  # noqa: E402
 from cloudflared_quick_tunnel_terminal import (  # noqa: E402
     ProtocolError, TerminalSession, control_message, dimensions, resize, start_ssh,
 )
@@ -116,6 +118,58 @@ def resume_target(request: dict, sessions: dict[str, TerminalSession]) -> tuple[
     if type(offset) is not int or offset < 0:
         raise ProtocolError("bad_request", "Invalid output offset")
     return session, offset
+
+
+async def files_for_session(wire: SecureSocket, session: TerminalSession, request: dict) -> None:
+    if not session.control_path or session.exited or session.ending:
+        raise FileError("Sign in to the terminal before browsing files.")
+    # A missing or stale master must never fall back to a new SSH login.
+    args = [SSH, "-F", "none", "-T", "-S", str(session.control_path), "-o", "ControlMaster=no",
+            "-o", "ProxyCommand=false", "-o", "BatchMode=yes", "-l", session.user]
+    cwd = request.get("cwd")
+    cwd = cwd.encode() if isinstance(cwd, str) and cwd.startswith("/") and "\x00" not in cwd else None
+    name = request.get("qtty")
+    if isinstance(name, str) and QTTY_NAME_RE.fullmatch(name) and os.access(QTTY, os.X_OK):
+        inspect = await asyncio.create_subprocess_exec(
+            *args, "--", SSH_HOST, QTTY, "cwd", name,
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            output, _ = await asyncio.wait_for(inspect.communicate(), 3)
+            location = json.loads(output) if inspect.returncode == 0 else None
+            if isinstance(location, str) and location.startswith("/") and "\x00" not in location:
+                cwd = location.encode(errors="surrogateescape")
+        except (ValueError, UnicodeError, asyncio.TimeoutError):
+            pass
+        finally:
+            if inspect.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    inspect.kill()
+                await inspect.wait()
+    process = await asyncio.create_subprocess_exec(
+        *args, "-s", "--", SSH_HOST, "sftp",
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+    )
+    work = asyncio.create_task(serve_files(wire, process, cwd))
+    tasks = (work, asyncio.create_task(wire.wait_closed()), asyncio.create_task(session.finished.wait()))
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        if work not in done:
+            await wire.close()
+            # Let the SFTP upload remove its partial file before cancelling the operation.
+            done, _ = await asyncio.wait([work], timeout=2)
+        if work in done:
+            work.result()
+    except (OSError, asyncio.IncompleteReadError, asyncio.TimeoutError) as error:
+        raise FileError("SSH file access is unavailable. Sign in and verify SFTP is enabled on the host.") from error
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.terminate()
+            await process.wait()
 
 
 def encrypted_openssh_key(data: bytes) -> bool:
@@ -214,7 +268,7 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
         session.control_path = control
         ready = {"type": "ready", "v": 1}
         if resumable:
-            ready |= {"session": session_id, "resume": session.secret}
+            ready |= {"session": session_id, "resume": session.secret, "files": True}
         return session, session.claim(websocket, 0), ready
 
     async def open_session(websocket: SecureSocket, hello: dict):
@@ -250,6 +304,9 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
             except asyncio.TimeoutError:
                 raise ProtocolError("timeout", "Timed out waiting for terminal hello") from None
             request = control_message(message)
+            if request.get("type") == "files":
+                await files_for_session(websocket, owned_session(request, sessions), request)
+                return
             start = {"resume": resume_session, "fork": fork_session}.get(request.get("type"), open_session)
             session, attachment, header = await start(websocket, request)
             await session.serve(attachment, header)
@@ -261,6 +318,8 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
             await report_error(websocket, ProtocolError("ssh_error", "Terminal I/O failed", 1011))
         except ProtocolError as exc:
             await report_error(websocket, exc)
+        except FileError as exc:
+            await report_error(websocket, ProtocolError("files", str(exc)))
 
     stopped = asyncio.Event()
     loop = asyncio.get_running_loop()

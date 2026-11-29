@@ -305,6 +305,8 @@ def main() -> int:
     parser.add_argument("--sessions", action="store_true", help="list sessions (same as qtty ls)")
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("ls", help="list sessions")
+    cwd = commands.add_parser("cwd", help="show the current directory for a session as JSON")
+    cwd.add_argument("name")
     new = commands.add_parser("new", help="start a session and attach to it")
     new.add_argument("name", nargs="?")
     attach_cmd = commands.add_parser("attach", aliases=["a"], help="attach to a session")
@@ -321,6 +323,12 @@ def main() -> int:
             parser.error("session names use letters, digits, '.', '_' and '-' (up to 32)")
     if args.sessions or args.command == "ls":
         return print_sessions()
+    if args.command == "cwd":
+        directory = next((item.get("cwd") for item in sessions() if item["name"] == args.name), None)
+        if directory is None:
+            return 1
+        print(json.dumps(directory))
+        return 0
     if args.command == "serve":
         asyncio.run(serve())
         return 0

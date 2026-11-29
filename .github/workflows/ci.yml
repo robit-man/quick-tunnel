@@ -23,6 +23,7 @@ jobs:
             gir1.2-ayatanaappindicator3-0.1 \
             gir1.2-notify-0.7 \
             openssh-client \
+            openssh-sftp-server \
             python3-cryptography \
             python3-gi \
             python3-pil \
