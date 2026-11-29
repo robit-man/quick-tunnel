@@ -10,6 +10,16 @@ Choose **Install** in [TTY](https://robit-man.github.io/tty/) or download a pack
 
 macOS builds are ad hoc signed and Windows installers are unsigned. The release publishes SHA-256 checksums for all five downloads.
 
+### Headless install on Debian or Ubuntu
+
+Run this one-liner on a systemd host as the non-root account that will own the Relay. It downloads and verifies the matching x64 or ARM64 package, installs OpenSSH, enables the system services, and writes only the Relay key to standard output.
+
+```sh
+( set -e; { sudo apt-get update; sudo apt-get install -y ca-certificates curl; tmp=$(mktemp -d); trap 'rm -rf -- "$tmp"' EXIT; chmod 755 "$tmp"; cd "$tmp"; release=https://github.com/robit-man/cloudflared-quick-tunnel-tray/releases/latest/download; package=quick-tunnel-tray-linux-$(dpkg --print-architecture).deb; curl -fsSLO "$release/$package" -O "$release/SHA256SUMS"; sha256sum --check --ignore-missing SHA256SUMS; sudo apt-get install -y openssh-server "./$package"; sudo systemctl enable --now ssh.service cloudflared-quick-tunnel.service; } >&2; cloudflared-quick-tunnelctl start --relay --json | python3 -c 'import json, sys; key = json.load(sys.stdin)["relay_key"]; print(key) if key else sys.exit("Relay is not ready")' )
+```
+
+Paste the key into TTY and sign in with your SSH account. With the same Unix account and Relay state, the key survives reboots and network moves. The host reconnects over outbound HTTPS WebSocket on TCP port 443. Keep the key private. [Open TTY](https://tty.pointblankllc.com/)
+
 ## Linux setup from source
 
 ```sh
