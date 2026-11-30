@@ -180,11 +180,17 @@ async def serve(settings, read_setting, send, packet, join=None) -> None:
             if read_setting() != settings:
                 raise ProviderError("Desktop sharing was stopped on the host.")
 
+    async def heartbeat():
+        while True:
+            await asyncio.sleep(5)
+            writer.write(instruction("nop"))
+            await writer.drain()
+
     tasks = []
     try:
         send({"type":"desktop-ready", "backend":settings["backend"], "control":True, "provider_id":connection,
               "sources":[{"id":"desktop", "title":settings.get("remote_app") or "Full desktop"}]})
-        tasks = [asyncio.create_task(job()) for job in (host_output, browser_input, observe_consent)]
+        tasks = [asyncio.create_task(job()) for job in (host_output, browser_input, observe_consent, heartbeat)]
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
             task.result()

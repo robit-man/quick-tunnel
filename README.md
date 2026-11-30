@@ -176,7 +176,7 @@ Then point the application at `localhost:9000`.
 
 ### Remote desktop
 
-Tray v2.7.0 supports X11, RDP, and VNC. Upgrade the tray, then enroll one desktop provider as the Unix account used to sign in to TTY. Run `tty-desktop status` to check enrollment.
+Use tray v2.7.1 for X11, RDP, and VNC. Upgrade the tray, then enroll one desktop provider as the Unix account used to sign in to TTY. Run `tty-desktop status` to check enrollment.
 
 | Host desktop | Host enrollment |
 | --- | --- |
