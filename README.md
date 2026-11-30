@@ -174,13 +174,33 @@ Then point the application at `localhost:9000`.
 
 ## TTY Relay
 
-### Remote desktop on Linux
+### Remote desktop
 
-Tray v2.6.0 adds remote desktops and windows on Linux X11. Install Python Xlib, Pillow, and xdotool on the host, then run `tty-desktop enable` as the user in the X11 session you want to share. On Debian or Ubuntu the packages are `python3-xlib`, `python3-pil`, and `xdotool`. A headless host can share an existing virtual X11 display such as Xvfb.
+Tray v2.7.0 supports X11, RDP, and VNC. Upgrade the tray, then enroll one desktop provider as the Unix account used to sign in to TTY. Run `tty-desktop status` to check enrollment.
+
+| Host desktop | Host enrollment |
+| --- | --- |
+| Linux X11 or Xvfb | Install Python Xlib, Pillow, and xdotool. Run `tty-desktop enable` from the X11 session. The browser can choose individual windows. |
+| Linux Wayland | Enable desktop sharing and remote control in a compositor-supported server such as GNOME Remote Desktop or KDE KRdp. Start local Apache guacd, then run `tty-desktop enable-rdp --username YOUR_RDP_USER`. For a compositor with a local VNC server, use `tty-desktop enable-vnc`. |
+| Windows | Enable Windows Remote Desktop on a supported edition. Start guacd inside the tray's WSL distribution. In that distribution run the bundled `wsl/cloudflared_quick_tunnel_screen.py` with Python 3 and `enable-rdp --username YOUR_RDP_USER --host WINDOWS_IP`. Use the Windows host IP as seen from WSL or use `127.0.0.1` with mirrored networking. |
+| macOS | Enable Screen Sharing and set its VNC viewer password. Start native guacd. In Terminal run `"/Applications/Cloudflare Quick Tunnel Tray.app/Contents/MacOS/QuickTunnelTray" --tty-desktop enable-vnc`. |
+
+RDP and VNC use Apache Guacamole 1.6.0 through guacd listening on loopback. The default guacd port is 4822. Use `--guacd-port` for a different listener and `--port` for a different desktop server port. Docker hosts can use the same [pinned guacd image as YesMachine](https://github.com/robit-man/yesmachine/blob/main/vendor/browser-backend.json). At enrollment, TTY prompts privately for the desktop server password and saves it in the owner's mode-600 enrollment file. For a self-signed RDP server, add `--certificate /path/to/server.crt` with the host's trusted certificate. RDP defaults to Network Level Authentication.
+
+RDP and VNC show the desktop session provided by the host server. For an RDP server with published RemoteApps, add `--remote-app '||APP_ALIAS'` during enrollment to open one published app. [GNOME setup](https://help.gnome.org/gnome-help/sharing-desktop.html) · [WSL networking](https://learn.microsoft.com/en-us/windows/wsl/networking) · [macOS Screen Sharing](https://support.apple.com/guide/mac-help/turn-mac-screen-sharing-on-or-off-mh11848/mac)
+
+On Linux with Docker, start the pinned guacd 1.6.0 service on loopback:
+
+```sh
+docker run -d --restart unless-stopped --name tty-guacd --network host --cap-drop ALL \
+  --security-opt no-new-privileges --entrypoint /opt/guacamole/sbin/guacd \
+  guacamole/guacd@sha256:8974eaa9ba32f713daf311e7cc8cd7e4cdfba1edea39eed75524e78ef4b08f4f \
+  -b 127.0.0.1 -l 4822 -f
+```
 
 Sign in to SSH in TTY and choose the monitor icon in the pane header. Pick **Full desktop** or a window. **Control** enables mouse, touch, and keyboard input. Touch can tap and drag directly on the screen, and two fingers scroll. The on-screen **Keyboard** button opens mobile text entry. Run `tty-desktop disable` on the host to end access.
 
-Relay sessions start with encrypted desktop traffic over TTY Relay. The host tries to start a temporary Cloudflare Quick Tunnel for the desktop channel. The signed-in SSH connection delivers a one-use Noise key to the browser. The ephemeral endpoint serves only the desktop channel, and TTY returns to Relay if the tunnel fails. Closing the desktop viewer ends its separate connection. Frame resolution and JPEG quality adapt to delivery time. The phone interaction design draws from YesMachine. [YesMachine](https://github.com/robit-man/yesmachine)
+Relay sessions start with encrypted desktop traffic over TTY Relay. The host tries to start a temporary Cloudflare Quick Tunnel for the desktop channel. The signed-in SSH connection delivers a one-use Noise key to the browser. The ephemeral endpoint serves only the desktop channel, and TTY returns to Relay if the tunnel fails. Closing the desktop viewer ends its separate connection. X11 frame resolution and JPEG quality adapt to delivery time. The RDP and VNC backends reuse Apache Guacamole, as does YesMachine. [YesMachine](https://github.com/robit-man/yesmachine)
 
 ### Files
 

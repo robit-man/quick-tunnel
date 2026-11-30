@@ -1,9 +1,12 @@
 #!/usr/bin/python3
-"""Opt-in X11 capture and input for the desktop channel of a signed-in TTY."""
+"""Enroll a desktop provider for the desktop channel of a signed-in TTY."""
 
 from __future__ import annotations
 
 import argparse
+import asyncio
+import getpass
+import ipaddress
 import io
 import json
 import os
@@ -13,6 +16,12 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+# The package installs this command in bin and its provider module in libexec.
+module_dir = Path(__file__).resolve().parent
+sys.path.insert(0, str(module_dir))
+sys.path.append(str(module_dir.parent / "libexec"))
+from cloudflared_quick_tunnel_guac import ProviderError, rdp_cert_fingerprint, serve as guac_serve  # noqa: E402
 
 MAX_FRAME = 4 * 1024 * 1024
 MAX_PIXELS = 4096 * 4096
@@ -36,19 +45,55 @@ class ScreenError(Exception):
 
 
 def setting_file() -> Path:
-    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "pointblank-tty" / "desktop.json"
+    # The graphical session and sshd may have different XDG_CONFIG_HOME values.
+    return Path.home() / ".config/pointblank-tty/desktop.json"
+
+
+def legacy_setting() -> Path | None:
+    configured = Path(os.environ.get("XDG_CONFIG_HOME", ""))
+    return configured / "pointblank-tty/desktop.json" if configured.is_absolute() else None
+
+
+def valid_port(value) -> bool:
+    return type(value) is int and 1 <= value <= 65535
+
+
+def valid_server(value) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return not address.is_unspecified and not address.is_multicast
 
 
 def read_setting() -> dict:
     try:
-        value = json.loads(setting_file().read_bytes())
+        target = setting_file()
+        if not target.exists() and legacy_setting() is not None:
+            target = legacy_setting()
+        if target.stat().st_mode & 0o077:
+            raise ScreenError("Set the desktop enrollment file to mode 600.")
+        value = json.loads(target.read_bytes())
+        backend = value.get("backend", "x11")
+        if backend in ("rdp", "vnc"):
+            if not valid_port(value.get("port")) or not valid_port(value.get("guacd")) or not valid_server(value.get("host")):
+                raise ValueError
+            if backend == "vnc" and not ipaddress.ip_address(value["host"]).is_loopback:
+                raise ValueError
+            if not isinstance(value.get("password"), str):
+                raise ValueError
+            return value
         if not isinstance(value.get("display"), str) or not re.fullmatch(r":\d+(?:\.\d+)?", value["display"]):
             raise ValueError
         if not isinstance(value.get("authority"), str) or not Path(value["authority"]).is_absolute():
             raise ValueError
         return value
+    except FileNotFoundError:
+        raise ScreenError("Desktop sharing is off. Enroll X11, Wayland/RDP or VNC on the host with tty-desktop.") from None
     except (OSError, ValueError, AttributeError):
-        raise ScreenError("Desktop sharing is off. Run tty-desktop enable in the host’s X11 session.") from None
+        raise ScreenError("The saved desktop enrollment could not be read. Re-enroll the host desktop.") from None
 
 
 class Screen:
@@ -328,17 +373,74 @@ def send(value: dict) -> None:
     packet(b"j", json.dumps(value).encode())
 
 
-def main() -> None:
+def save_setting(settings: dict) -> None:
+    target = setting_file()
+    target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=target.parent, delete=False) as output:
+        json.dump(settings, output)
+    Path(output.name).replace(target)
+
+
+def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("enable", "disable", "serve"))
-    action = parser.parse_args().action
+    parser.add_argument("action", choices=("enable", "enable-rdp", "enable-vnc", "disable", "status", "serve"))
+    parser.add_argument("--host", default="127.0.0.1", help="local desktop server IP")
+    parser.add_argument("--port", type=int, help="desktop server port")
+    parser.add_argument("--guacd-port", type=int, default=4822, help="local Apache guacd port")
+    parser.add_argument("--username", help="RDP username")
+    parser.add_argument("--domain", help="RDP login domain")
+    parser.add_argument("--certificate", type=Path, help="trusted RDP server PEM certificate for a self-signed server")
+    parser.add_argument("--tls-only", action="store_true", help="use TLS instead of RDP Network Level Authentication")
+    parser.add_argument("--remote-app", help="optional server-published RemoteApp alias such as ||Editor")
+    parser.add_argument("--join", help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+    action = args.action
     if os.geteuid() == 0:
         raise SystemExit("Use the Unix account that owns the desktop.")
     if action == "disable":
         setting_file().unlink(missing_ok=True)
+        if legacy_setting() is not None:
+            legacy_setting().unlink(missing_ok=True)
         print("TTY desktop sharing is off.")
         return
+    if action == "status":
+        try:
+            print("Enrolled desktop provider:", read_setting().get("backend", "x11"))
+        except ScreenError as problem:
+            print(str(problem))
+            raise SystemExit(1) from None
+        return
+    if action in ("enable-rdp", "enable-vnc"):
+        backend = action.split("-")[1]
+        if not valid_server(args.host) or not valid_port(args.guacd_port) or args.port is not None and not valid_port(args.port):
+            parser.error("Enter a desktop server IP and valid ports.")
+        if backend == "vnc" and not ipaddress.ip_address(args.host).is_loopback:
+            parser.error("Enroll a local VNC server on loopback.")
+        if backend == "rdp" and not args.username:
+            parser.error("Enter the desktop's RDP username with --username.")
+        settings = {"backend":backend, "host":args.host, "guacd":args.guacd_port, "port":args.port or (
+            3389 if backend == "rdp" else 5900), "username":args.username or "", "domain":args.domain or "",
+            "security":"tls" if args.tls_only else "nla", "remote_app":args.remote_app or ""}
+        if backend == "rdp" and args.certificate:
+            import hashlib
+            import ssl
+            try:
+                pem = args.certificate.read_text().strip("\0 \t\r\n")
+                expected = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+                if expected != rdp_cert_fingerprint(args.host, settings["port"]):
+                    raise ProviderError("The enrolled RDP certificate does not match the listening server.")
+                settings["certificate"] = expected
+            except (ValueError, OSError, ProviderError) as problem:
+                raise SystemExit(str(problem)) from None
+        settings["password"] = getpass.getpass(backend.upper() + " password: ")
+        if not settings["password"]:
+            raise SystemExit("Enter the desktop server password.")
+        save_setting(settings)
+        print("TTY desktop sharing enabled via " + backend.upper() + ".")
+        return
     if action == "enable":
+        if os.environ.get("XDG_SESSION_TYPE") == "wayland":
+            raise SystemExit("Enroll your Wayland session with tty-desktop enable-rdp or enable-vnc.")
         display = os.environ.get("DISPLAY", "")
         authority = Path(os.environ.get("XAUTHORITY") or Path.home() / ".Xauthority").resolve()
         if not re.fullmatch(r":\d+(?:\.\d+)?", display):
@@ -348,21 +450,24 @@ def main() -> None:
             Screen(settings).close()
         except ScreenError as problem:
             raise SystemExit(str(problem)) from None
-        target = setting_file()
-        target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        with tempfile.NamedTemporaryFile(mode="w", dir=target.parent, delete=False) as output:
-            json.dump(settings, output)
-        Path(output.name).replace(target)
+        save_setting(settings)
         print("TTY desktop sharing enabled for this X11 display.")
         return
     screen = None
     try:
-        screen = Screen(read_setting())
-        screen.run()
-    except ScreenError as problem:
+        settings = read_setting()
+        if settings.get("backend") in ("rdp", "vnc"):
+            join = args.join if args.join and re.fullmatch(r"\$[A-Za-z0-9_-]{1,80}", args.join) else None
+            asyncio.run(guac_serve(settings, read_setting, send, packet, join))
+        else:
+            screen = Screen(settings)
+            screen.run()
+    except (ScreenError, ProviderError) as problem:
         send({"type": "desktop-error", "message": str(problem)})
     except (BrokenPipeError, KeyboardInterrupt):
         pass
+    except (OSError, ValueError, asyncio.TimeoutError, asyncio.IncompleteReadError):
+        send({"type": "desktop-error", "message": "The desktop provider disconnected or timed out."})
     finally:
         if screen is not None:
             screen.close()

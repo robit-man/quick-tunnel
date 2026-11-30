@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import secrets
+import shlex
 import signal
 import socket
 import stat
@@ -128,8 +129,22 @@ def authenticated_ssh(session: TerminalSession) -> list[str]:
             "-o", "ProxyCommand=false", "-o", "BatchMode=yes", "-l", session.user]
 
 
-def desktop_command(session: TerminalSession) -> list[str]:
-    return [*authenticated_ssh(session), "--", SSH_HOST, TTY_DESKTOP, "serve"]
+def desktop_helper() -> list[str]:
+    if os.access(TTY_DESKTOP, os.X_OK):
+        return [TTY_DESKTOP]
+    if sys.platform == "darwin" and getattr(sys, "frozen", False):
+        return [sys.executable, "--tty-desktop"]
+    bundled = Path(__file__).with_name("cloudflared_quick_tunnel_screen.py")
+    if bundled.is_file():
+        return [sys.executable, "-I", str(bundled)]
+    return []
+
+
+def desktop_command(session: TerminalSession, provider: str | None = None) -> list[str]:
+    command = [*desktop_helper(), "serve"]
+    if provider:
+        command += ["--join", provider]
+    return [*authenticated_ssh(session), "--", SSH_HOST, shlex.join(command)]
 
 
 async def files_for_session(wire: SecureSocket, session: TerminalSession, request: dict) -> None:
@@ -279,9 +294,10 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
         ready = {"type": "ready", "v": 1}
         if resumable:
             ready |= {"session": session_id, "resume": session.secret, "files": True}
-            if os.access(TTY_DESKTOP, os.X_OK):
+            if desktop_helper():
                 ready["desktop"] = True
-                session.upgrade_desktop = lambda attachment: desktop_upgrade(attachment, desktop_command(session))
+                session.upgrade_desktop = lambda attachment: desktop_upgrade(
+                    attachment, desktop_command(session, attachment.desktop_provider))
         return session, session.claim(websocket, 0), ready
 
     async def open_session(websocket: SecureSocket, hello: dict):

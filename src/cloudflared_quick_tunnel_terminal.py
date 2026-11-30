@@ -154,6 +154,7 @@ class Attachment:
         self.closed = asyncio.Event()
         self.desktop_channels = 0
         self.desktop_ready = 0
+        self.desktop_provider = None
         self.upgrade_task = None
 
 

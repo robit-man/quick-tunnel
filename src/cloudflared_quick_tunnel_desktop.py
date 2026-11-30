@@ -333,6 +333,11 @@ class Tray:
 
 
 def main() -> int:
+    if sys.argv[1:2] == ["--tty-desktop"] and not WINDOWS:
+        from cloudflared_quick_tunnel_screen import main as desktop_setup
+
+        desktop_setup(sys.argv[2:])
+        return 0
     if sys.argv[1:] in (["--show-relay-qr"], ["--test-relay-qr"]):
         return show_qr_window(self_test=sys.argv[1] == "--test-relay-qr")
     if sys.argv[1:2] in (["--desktop"], ["--relay-desktop"]) and not WINDOWS:
@@ -347,6 +352,7 @@ def main() -> int:
             assert (BUNDLE / "wsl" / "cloudflared_quick_tunnel_relay.py").is_file()
             assert (BUNDLE / "wsl" / "cloudflared_quick_tunnel_files.py").is_file()
             assert (BUNDLE / "wsl" / "cloudflared_quick_tunnel_display.py").is_file()
+            assert (BUNDLE / "wsl" / "cloudflared_quick_tunnel_guac.py").is_file()
         else:
             from cloudflared_quick_tunnel_gateway import publish_relay, respond
 

@@ -22,7 +22,7 @@ MAX_FRAME = 4 * 1024 * 1024
 HELLO_TIMEOUT = 5
 QUICK_HOST = re.compile(rb"https://([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.trycloudflare\.com)\b")
 COMMANDS = frozenset({"desktop-select", "desktop-list", "desktop-frame", "desktop-control",
-                      "desktop-release", "desktop-pointer", "desktop-key", "desktop-text"})
+                      "desktop-release", "desktop-pointer", "desktop-key", "desktop-text", "desktop-guac"})
 BUSY_MESSAGE = "Desktop sharing is already connected to this terminal."
 
 
@@ -49,6 +49,7 @@ async def desktop_channel(wire, attachment, command) -> None:
 
     async def to_browser():
         nonlocal ready
+        guacamole = False
         expected = 0
         while True:
             length = int.from_bytes(await process.stdout.readexactly(4), "big")
@@ -59,10 +60,16 @@ async def desktop_channel(wire, attachment, command) -> None:
                 expected = 0
                 # The Noise transport splits the frame while keeping it off the SSH PTY.
                 await wire.send(packet[1:])
+            elif packet[0] == ord("g") and guacamole and length <= 49153:
+                await wire.send(packet[1:])
             elif packet[0] == ord("j") and not expected and length <= 32768:
                 payload = json.loads(packet[1:])
                 if payload.get("type") == "desktop-ready":
                     ready = True
+                    guacamole = payload.get("backend") in ("rdp", "vnc")
+                    provider = payload.pop("provider_id", None)
+                    if guacamole and isinstance(provider, str) and re.fullmatch(r"\$[A-Za-z0-9_-]{1,80}", provider):
+                        attachment.desktop_provider = provider
                     attachment.desktop_ready += 1
                 if payload.get("type") == "desktop-frame":
                     expected = payload.get("bytes")

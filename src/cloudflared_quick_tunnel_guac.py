@@ -1,0 +1,202 @@
+"""Use a local Apache guacd to attach an explicitly configured RDP or VNC desktop."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import socket
+import ssl
+import struct
+import sys
+
+
+class ProviderError(Exception):
+    pass
+
+
+def instruction(*parts) -> bytes:
+    values = map(str, parts)
+    return (",".join(f"{len(value)}.{value}" for value in values) + ";").encode()
+
+
+async def read_instruction(reader) -> list[str]:
+    parts = []
+    for _ in range(128):
+        prefix = await reader.readuntil(b".")
+        if len(prefix) > 7 or not prefix[:-1].isdigit():
+            break
+        size = int(prefix[:-1])
+        if size > 4096:
+            break
+        parts.append((await reader.readexactly(size)).decode())
+        separator = await reader.readexactly(1)
+        if separator == b";":
+            return parts
+        if separator != b",":
+            break
+    raise ProviderError("The local guacd service returned an invalid handshake.")
+
+
+def rdp_cert_fingerprint(host: str, port: int) -> str:
+    # TPKT/X.224 Connection Request with the TLS and CredSSP protocol bits.
+    request = struct.pack("!BBH", 3, 0, 19) + bytes.fromhex("0ee00000000000") + struct.pack("<BBHI", 1, 0, 8, 3)
+    with socket.create_connection((host, port), timeout=4) as wire:
+        wire.sendall(request)
+        with wire.makefile("rb") as stream:
+            header = stream.read(4)
+            if len(header) != 4 or header[:2] != bytes((3, 0)):
+                raise ProviderError("The enrolled server did not negotiate RDP.")
+            length = int.from_bytes(header[2:], "big") - 4
+            if not 15 <= length <= 4092:
+                raise ProviderError("Invalid RDP connection confirmation.")
+            response = stream.read(length)
+            if len(response) != length:
+                raise ProviderError("The enrolled RDP server closed the connection.")
+            kind, _, size, protocol = struct.unpack("<BBHI", response[-8:])
+            if kind != 2 or size != 8 or protocol not in (1, 2, 8):
+                raise ProviderError("The enrolled RDP server must use TLS or Network Level Authentication.")
+        # Inspect the certificate before any credentials are sent. The private
+        # enrollment pins the expected certificate explicitly.
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        with context.wrap_socket(wire, server_hostname=host) as secured:
+            return hashlib.sha256(secured.getpeercert(binary_form=True)).hexdigest()
+
+
+async def connect(settings: dict, join: str | None):
+    backend = settings["backend"]
+    target, port = settings["host"], settings["port"]
+    pin = settings.get("certificate")
+    if backend == "rdp" and pin and not join:
+        actual = await asyncio.to_thread(rdp_cert_fingerprint, target, port)
+        if not hmac.compare_digest(actual, pin):
+            raise ProviderError("The RDP certificate changed. Re-enroll it from the host.")
+    try:
+        reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", settings["guacd"]), 4)
+    except (OSError, asyncio.TimeoutError):
+        raise ProviderError("Start Apache guacd on the enrolled loopback port.") from None
+    try:
+        writer.write(instruction("select", join or backend))
+        await writer.drain()
+        offered = await asyncio.wait_for(read_instruction(reader), 6)
+        if not offered or offered[0] != "args":
+            raise ProviderError("The local guacd service does not support the enrolled provider.")
+        arguments = {
+            "hostname":target, "port":port,
+            "username":settings.get("username", ""), "password":settings.get("password", ""),
+            "color-depth":24, "disable-audio":"true", "enable-drive":"false", "enable-printing":"false",
+            "disable-copy":"true", "disable-paste":"true",
+        }
+        if backend == "rdp":
+            arguments.update({"security":settings.get("security","nla"), "ignore-cert":"true" if pin else "false",
+                              "client-name":"TTY", "server-layout":"en-us-qwerty",
+                              "remote-app":settings.get("remote_app", ""), "domain":settings.get("domain","")})
+        width, height = settings.get("width", 1600), settings.get("height", 900)
+        writer.writelines((
+            instruction("size", width, height, 96), instruction("audio"), instruction("video"),
+            instruction("image", "image/png", "image/jpeg", "image/webp"),
+            instruction("connect", *(value if value.startswith("VERSION_") else arguments.get(value, "")
+                                      for value in offered[1:]))
+        ))
+        await writer.drain()
+        answer = await asyncio.wait_for(read_instruction(reader), 12)
+        if len(answer) < 2 or answer[0] != "ready":
+            raise ProviderError(f"The enrolled {backend.upper()} desktop refused the connection.")
+        return reader, writer, answer[1]
+    except BaseException:
+        writer.close()
+        raise
+
+
+def permitted(parts: object, active: bool) -> bool:
+    if not isinstance(parts, list) or not 2 <= len(parts) <= 8:
+        return False
+    if not all(isinstance(part, str) and len(part) < 96 and part.isascii() for part in parts):
+        return False
+    opcode, *fields = parts
+    if opcode == "sync":
+        return len(fields) == 1 and fields[0].isdigit()
+    if opcode == "ack":
+        return len(fields) == 3 and fields[0].isdigit() and fields[2].isdigit()
+    if not active or not all(field.isdigit() for field in fields):
+        return False
+    if opcode == "key" and len(fields) == 2:
+        return int(fields[0]) <= 0x110FFFF and fields[1] in ("0", "1")
+    if opcode == "mouse" and 3 <= len(fields) <= 4:
+        return max(map(int, fields[:2])) <= 32767 and int(fields[2]) <= 127
+    return False
+
+
+async def serve(settings, read_setting, send, packet, join=None) -> None:
+    reader, writer, connection = await connect(settings, join)
+    pipe_reader = asyncio.StreamReader(limit=4096)
+    loop = asyncio.get_running_loop()
+    pipe, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(pipe_reader), sys.stdin.buffer)
+    active = False
+    keys = set()
+    last_mouse = (0, 0, 0)
+
+    def release():
+        for key in keys:
+            writer.write(instruction("key", key, 0))
+        keys.clear()
+        writer.write(instruction("mouse", last_mouse[0], last_mouse[1], 0))
+
+    async def host_output():
+        while data := await reader.read(49152):
+            packet(b"g", data)
+
+    async def browser_input():
+        nonlocal active, last_mouse
+        while line := await pipe_reader.readline():
+            request = json.loads(line)
+            if request.get("type") == "desktop-control":
+                if active:
+                    release()
+                active = request.get("enabled") is True
+            elif request.get("type") == "desktop-release":
+                if active:
+                    release()
+            elif request.get("type") == "desktop-guac":
+                parts = request.get("parts")
+                if permitted(parts, active):
+                    if parts[0] == "key":
+                        if parts[2] == "1":
+                            keys.add(parts[1])
+                        else:
+                            keys.discard(parts[1])
+                    elif parts[0] == "mouse":
+                        last_mouse = tuple(parts[1:4])
+                    writer.write(instruction(*parts))
+            await writer.drain()
+
+    async def observe_consent():
+        while True:
+            await asyncio.sleep(.5)
+            if read_setting() != settings:
+                raise ProviderError("Desktop sharing was stopped on the host.")
+
+    tasks = []
+    try:
+        send({"type":"desktop-ready", "backend":settings["backend"], "control":True, "provider_id":connection,
+              "sources":[{"id":"desktop", "title":settings.get("remote_app") or "Full desktop"}]})
+        tasks = [asyncio.create_task(job()) for job in (host_output, browser_input, observe_consent)]
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if active and not writer.is_closing():
+            release()
+            try:
+                await asyncio.wait_for(writer.drain(), .25)
+            except (OSError, asyncio.TimeoutError):
+                pass
+        writer.close()
+        pipe.close()
