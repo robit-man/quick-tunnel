@@ -353,10 +353,14 @@ def main() -> int:
             assert (BUNDLE / "wsl" / "cloudflared_quick_tunnel_files.py").is_file()
             assert (BUNDLE / "wsl" / "cloudflared_quick_tunnel_display.py").is_file()
             assert (BUNDLE / "wsl" / "cloudflared_quick_tunnel_guac.py").is_file()
+            assert (BUNDLE / "wsl" / "cloudflared_quick_tunnel_desktop_session.py").is_file()
+            assert (BUNDLE / "wsl" / "cloudflared_quick_tunnel_wayland.py").is_file()
         else:
             from cloudflared_quick_tunnel_gateway import publish_relay, respond
+            from cloudflared_quick_tunnel_screen import main as desktop_provider
 
             assert callable(respond) and callable(publish_relay)
+            assert callable(desktop_provider)
             assert browser_command(relay=True)[-1] == "--relay-desktop"
         return subprocess.call([str(CLOUDFLARED), "--version"], creationflags=PROCESS_FLAGS)
 

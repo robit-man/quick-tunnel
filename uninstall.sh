@@ -17,6 +17,8 @@ rm -f \
     /usr/local/libexec/cloudflared_quick_tunnel_files.py \
     /usr/local/libexec/cloudflared_quick_tunnel_display.py \
     /usr/local/libexec/cloudflared_quick_tunnel_guac.py \
+    /usr/local/libexec/cloudflared_quick_tunnel_desktop_session.py \
+    /usr/local/libexec/cloudflared_quick_tunnel_wayland.py \
     /usr/local/bin/tty-desktop \
     /usr/local/libexec/cloudflared_quick_tunnel_relay.py \
     /usr/local/libexec/cloudflared_quick_tunnel_relay_settings.py \

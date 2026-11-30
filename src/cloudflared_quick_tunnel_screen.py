@@ -11,10 +11,12 @@ import io
 import json
 import os
 import re
+import select
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 # The package installs this command in bin and its provider module in libexec.
@@ -22,6 +24,8 @@ module_dir = Path(__file__).resolve().parent
 sys.path.insert(0, str(module_dir))
 sys.path.append(str(module_dir.parent / "libexec"))
 from cloudflared_quick_tunnel_guac import ProviderError, rdp_cert_fingerprint, serve as guac_serve  # noqa: E402
+from cloudflared_quick_tunnel_desktop_session import DesktopSessionError, check_session, discover  # noqa: E402
+from cloudflared_quick_tunnel_wayland import WaylandError, WaylandScreen  # noqa: E402
 
 MAX_FRAME = 4 * 1024 * 1024
 MAX_PIXELS = 4096 * 4096
@@ -44,9 +48,25 @@ class ScreenError(Exception):
     pass
 
 
+class NoEnrollment(ScreenError):
+    pass
+
+
+def key_name(code: str) -> str | None:
+    if re.fullmatch(r"Key[A-Z]|Digit[0-9]", code):
+        return code[-1].lower()
+    if re.fullmatch(r"F(?:[1-9]|1[0-9]|2[0-4])", code):
+        return code
+    return KEYS.get(code)
+
+
 def setting_file() -> Path:
     # The graphical session and sshd may have different XDG_CONFIG_HOME values.
     return Path.home() / ".config/pointblank-tty/desktop.json"
+
+
+def disabled_file() -> Path:
+    return setting_file().with_name("desktop.disabled")
 
 
 def legacy_setting() -> Path | None:
@@ -69,6 +89,8 @@ def valid_server(value) -> bool:
 
 
 def read_setting() -> dict:
+    if disabled_file().exists():
+        raise ScreenError("Desktop sharing is disabled for this host account.")
     try:
         target = setting_file()
         if not target.exists() and legacy_setting() is not None:
@@ -91,9 +113,16 @@ def read_setting() -> dict:
             raise ValueError
         return value
     except FileNotFoundError:
-        raise ScreenError("Desktop sharing is off. Enroll X11, Wayland/RDP or VNC on the host with tty-desktop.") from None
+        raise NoEnrollment("No desktop provider has been enrolled.") from None
     except (OSError, ValueError, AttributeError):
         raise ScreenError("The saved desktop enrollment could not be read. Re-enroll the host desktop.") from None
+
+
+def resolve_setting() -> dict:
+    try:
+        return read_setting()
+    except NoEnrollment:
+        return discover()
 
 
 class Screen:
@@ -104,7 +133,7 @@ class Screen:
             from Xlib.ext import composite, xtest
         except ImportError:
             raise ScreenError("Install Python Xlib and Pillow on the host.") from None
-        if os.environ.get("XDG_SESSION_TYPE") == "wayland":
+        if "session" not in settings and os.environ.get("XDG_SESSION_TYPE") == "wayland":
             raise ScreenError("Desktop capture requires an X11 session or a virtual X11 display.")
         os.environ["XAUTHORITY"] = settings["authority"]
         try:
@@ -126,6 +155,7 @@ class Screen:
         self.last_frame = None
         self.display.set_error_handler(lambda *_: None)
         self.cursor_available = self.display.has_extension("XFIXES")
+        self.can_control = self.display.has_extension("XTEST")
         if self.cursor_available:
             self.display.xfixes_query_version()
 
@@ -288,72 +318,36 @@ class Screen:
             return
         if not down or not self.inside(self.display.get_input_focus().focus):
             return
-        name = KEYS.get(code)
-        if re.fullmatch(r"Key[A-Z]|Digit[0-9]", code):
-            name = code[-1].lower()
-        if re.fullmatch(r"F(?:[1-9]|1[0-9]|2[0-4])", code):
-            name = code
+        name = key_name(code)
         key = self.display.keysym_to_keycode(self.XK.string_to_keysym(name)) if name else 0
         if key:
             self.pressed.add(key)
             self.pressed_codes[code] = key
             self.xtest.fake_input(self.display, self.X.KeyPress, key)
 
-    def run(self) -> None:
-        send({"type": "desktop-ready", "sources": self.extensions(), "cursor": self.cursor_available,
-              "control": self.display.has_extension("XTEST")})
-        for line in iter(lambda: sys.stdin.buffer.readline(4097), b""):
-            if len(line) > 4096 or read_setting() != self.settings:
-                raise ScreenError("Desktop sharing was stopped on the host.")
-            message = json.loads(line)
-            kind = message["type"]
-            if kind == "desktop-list":
-                send({"type": "desktop-sources", "sources": self.extensions()})
-            elif kind == "desktop-select":
-                self.select(message.get("source"))
-                send({"type": "desktop-selected", "source": message["source"]})
-            elif kind == "desktop-frame":
-                width, quality = message.get("width"), message.get("quality")
-                if type(width) is not int or not 360 <= width <= 2560 or type(quality) is not int or not 30 <= quality <= 90:
-                    raise ScreenError("Invalid desktop frame parameters.")
-                try:
-                    frame = self.image(width, quality)
-                except ScreenError as problem:
-                    send({"type": "desktop-unavailable", "message": str(problem)})
-                    continue
-                except Exception:
-                    send({"type": "desktop-unavailable", "message": "The selected window is unavailable."})
-                    continue
-                if frame:
-                    send({"type": "desktop-frame", "bytes": len(frame)})
-                    packet(b"f", frame)
-                else:
-                    send({"type": "desktop-unchanged"})
-            elif kind == "desktop-control":
-                self.release()
-                self.control = message.get("enabled") is True and self.display.has_extension("XTEST")
-                if self.control and self.target != self.root:
-                    self.target.configure(stack_mode=self.X.Above)
-                    if not self.inside(self.display.get_input_focus().focus):
-                        self.target.set_input_focus(self.X.RevertToParent, self.X.CurrentTime)
-                    self.display.flush()
-            elif kind == "desktop-release":
-                self.release()
-            elif self.control:
-                if kind == "desktop-pointer":
-                    self.mouse(message)
-                elif kind == "desktop-key":
-                    self.key(message)
-                elif kind == "desktop-text":
-                    text = message.get("text")
-                    if isinstance(text, str) and 0 < len(text) <= 512 and "\0" not in text and self.inside(self.display.get_input_focus().focus):
-                        try:
-                            subprocess.run(["xdotool", "type", "--clearmodifiers", "--delay", "0", "--", text],
-                                           env={**os.environ, "DISPLAY": self.settings["display"]}, check=False,
-                                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
-                        except (OSError, subprocess.TimeoutExpired):
-                            send({"type": "desktop-input-error", "message": "Install xdotool for mobile text entry."})
-                self.display.flush()
+    def set_control(self, enabled: bool) -> None:
+        self.release()
+        self.control = enabled and self.can_control
+        if self.control and self.target != self.root:
+            self.target.configure(stack_mode=self.X.Above)
+            if not self.inside(self.display.get_input_focus().focus):
+                self.target.set_input_focus(self.X.RevertToParent, self.X.CurrentTime)
+            self.display.flush()
+
+    def text(self, text: str) -> None:
+        if not self.inside(self.display.get_input_focus().focus):
+            return
+        try:
+            subprocess.run(
+                ["xdotool", "type", "--clearmodifiers", "--delay", "0", "--", text],
+                env={**os.environ, "DISPLAY": self.settings["display"]}, check=False,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            send({"type": "desktop-input-error", "message": "The host could not enter desktop text."})
+
+    def flush(self) -> None:
+        self.display.flush()
 
     def close(self) -> None:
         try:
@@ -362,6 +356,95 @@ class Screen:
             self.clear_pixmap()
         finally:
             self.display.close()
+
+
+def screen_messages(check):
+    pending = bytearray()
+    while True:
+        readable, _, _ = select.select([sys.stdin.buffer], [], [], .25)
+        check()
+        if not readable:
+            continue
+        chunk = sys.stdin.buffer.read1(8192)
+        if not chunk:
+            return
+        pending.extend(chunk)
+        while (end := pending.find(b"\n")) >= 0:
+            if end >= 4096:
+                raise ScreenError("Invalid desktop message.")
+            message = json.loads(pending[:end])
+            del pending[:end + 1]
+            check()
+            yield message
+        if len(pending) >= 4096:
+            raise ScreenError("Invalid desktop message.")
+
+
+def run_screen(screen, settings):
+    automatic = "session" in settings
+    wayland = isinstance(screen, WaylandScreen)
+    next_check = 0
+
+    def check():
+        nonlocal next_check
+        if wayland:
+            screen.dispatch()
+        if disabled_file().exists():
+            raise ScreenError("Desktop sharing was stopped on the host.")
+        if time.monotonic() < next_check:
+            return
+        if automatic:
+            check_session(settings)
+            if wayland:
+                screen.check_unlocked()
+        elif read_setting() != settings:
+            raise ScreenError("Desktop sharing was stopped on the host.")
+        next_check = time.monotonic() + .5
+
+    check()
+    send({"type": "desktop-ready", "backend": settings.get("backend", "x11"),
+          "sources": screen.extensions(), "cursor": screen.cursor_available, "control": screen.can_control})
+    for message in screen_messages(check):
+        kind = message["type"]
+        if kind == "desktop-list":
+            send({"type": "desktop-sources", "sources": screen.extensions()})
+        elif kind == "desktop-select":
+            screen.select(message.get("source"))
+            send({"type": "desktop-selected", "source": message["source"]})
+        elif kind == "desktop-frame":
+            width, quality = message.get("width"), message.get("quality")
+            if type(width) is not int or not 360 <= width <= 2560 or type(quality) is not int or not 30 <= quality <= 90:
+                raise ScreenError("Invalid desktop frame parameters.")
+            try:
+                frame = screen.image(width, quality)
+            except ScreenError as problem:
+                send({"type": "desktop-unavailable", "message": str(problem)})
+                continue
+            except Exception:
+                if wayland:
+                    raise
+                send({"type": "desktop-unavailable", "message": "The selected display is unavailable."})
+                continue
+            check()
+            if frame:
+                send({"type": "desktop-frame", "bytes": len(frame)})
+                packet(b"f", frame)
+            else:
+                send({"type": "desktop-unchanged"})
+        elif kind == "desktop-control":
+            screen.set_control(message.get("enabled") is True)
+        elif kind == "desktop-release":
+            screen.release()
+        elif screen.control:
+            if kind == "desktop-pointer":
+                screen.mouse(message)
+            elif kind == "desktop-key":
+                screen.key(message)
+            elif kind == "desktop-text":
+                text = message.get("text")
+                if isinstance(text, str) and 0 < len(text) <= 512 and "\0" not in text:
+                    screen.text(text)
+            screen.flush()
 
 
 def packet(kind: bytes, data: bytes) -> None:
@@ -383,7 +466,7 @@ def save_setting(settings: dict) -> None:
 
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("enable", "enable-rdp", "enable-vnc", "disable", "status", "serve"))
+    parser.add_argument("action", choices=("auto", "enable", "enable-rdp", "enable-vnc", "disable", "status", "serve"))
     parser.add_argument("--host", default="127.0.0.1", help="local desktop server IP")
     parser.add_argument("--port", type=int, help="desktop server port")
     parser.add_argument("--guacd-port", type=int, default=4822, help="local Apache guacd port")
@@ -398,15 +481,23 @@ def main(argv=None) -> None:
     if os.geteuid() == 0:
         raise SystemExit("Use the Unix account that owns the desktop.")
     if action == "disable":
+        disabled_file().parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        disabled_file().touch(mode=0o600)
         setting_file().unlink(missing_ok=True)
         if legacy_setting() is not None:
             legacy_setting().unlink(missing_ok=True)
         print("TTY desktop sharing is off.")
         return
+    if action == "auto":
+        disabled_file().unlink(missing_ok=True)
+        print("TTY can discover the local desktop on connection.")
+        return
     if action == "status":
         try:
-            print("Enrolled desktop provider:", read_setting().get("backend", "x11"))
-        except ScreenError as problem:
+            settings = resolve_setting()
+            label = "Discovered local desktop:" if "session" in settings else "Enrolled desktop provider:"
+            print(label, settings.get("backend", "x11"))
+        except (ScreenError, DesktopSessionError) as problem:
             print(str(problem))
             raise SystemExit(1) from None
         return
@@ -436,6 +527,7 @@ def main(argv=None) -> None:
         if not settings["password"]:
             raise SystemExit("Enter the desktop server password.")
         save_setting(settings)
+        disabled_file().unlink(missing_ok=True)
         print("TTY desktop sharing enabled via " + backend.upper() + ".")
         return
     if action == "enable":
@@ -451,18 +543,19 @@ def main(argv=None) -> None:
         except ScreenError as problem:
             raise SystemExit(str(problem)) from None
         save_setting(settings)
+        disabled_file().unlink(missing_ok=True)
         print("TTY desktop sharing enabled for this X11 display.")
         return
     screen = None
     try:
-        settings = read_setting()
+        settings = resolve_setting()
         if settings.get("backend") in ("rdp", "vnc"):
             join = args.join if args.join and re.fullmatch(r"\$[A-Za-z0-9_-]{1,80}", args.join) else None
             asyncio.run(guac_serve(settings, read_setting, send, packet, join))
         else:
-            screen = Screen(settings)
-            screen.run()
-    except (ScreenError, ProviderError) as problem:
+            screen = WaylandScreen(settings, key_name, MAX_PIXELS, MAX_FRAME) if settings.get("backend") == "wayland" else Screen(settings)
+            run_screen(screen, settings)
+    except (ScreenError, DesktopSessionError, ProviderError, WaylandError) as problem:
         send({"type": "desktop-error", "message": str(problem)})
     except (BrokenPipeError, KeyboardInterrupt):
         pass

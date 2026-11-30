@@ -103,7 +103,7 @@ async def desktop_channel(wire, attachment, command) -> None:
     except (OSError, asyncio.IncompleteReadError, ValueError, ProtocolError):
         with contextlib.suppress(ConnectionClosed, SecureTransportError):
             await wire.send(json.dumps({"type": "desktop-error", "message":
-                "Desktop sharing ended." if ready else "Sign in with SSH and enable the desktop on the host."}))
+                "Desktop sharing ended." if ready else "The host desktop did not start. Reconnect to the terminal and retry."}))
     finally:
         for task in tasks:
             task.cancel()

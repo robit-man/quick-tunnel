@@ -36,6 +36,21 @@ if ! /usr/bin/python3 -I -c 'from qrcode.image.pil import PilImage' 2>/dev/null;
     /usr/bin/python3 -I -c 'from qrcode.image.pil import PilImage' || exit 1
 fi
 
+if ! /usr/bin/python3 -I -c 'import Xlib; import gi; gi.require_version("Gst", "1.0"); from gi.repository import Gst; Gst.init(None); assert Gst.ElementFactory.find("pipewiresrc")' 2>/dev/null ||
+    ! command -v xdotool >/dev/null 2>&1; then
+    echo "Installing desktop capture dependencies…"
+    if command -v apt-get >/dev/null 2>&1; then
+        if ! env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-xlib xdotool gir1.2-gstreamer-1.0 gstreamer1.0-plugins-base gstreamer1.0-pipewire; then
+            apt-get update
+            env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-xlib xdotool gir1.2-gstreamer-1.0 gstreamer1.0-plugins-base gstreamer1.0-pipewire
+        fi
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y python3-xlib xdotool python3-gstreamer1 gstreamer1-plugins-base pipewire-gstreamer
+    elif command -v pacman >/dev/null 2>&1; then
+        pacman -S --needed --noconfirm python-xlib xdotool gst-plugins-base gst-plugin-pipewire
+    fi
+fi
+
 /usr/bin/python3 -I - "$project_dir" <<'PY'
 import sys
 from pathlib import Path
@@ -207,6 +222,8 @@ cat > "$manifest" <<'FILES'
 0644 src/cloudflared_quick_tunnel_files.py /usr/local/libexec/cloudflared_quick_tunnel_files.py
 0644 src/cloudflared_quick_tunnel_display.py /usr/local/libexec/cloudflared_quick_tunnel_display.py
 0644 src/cloudflared_quick_tunnel_guac.py /usr/local/libexec/cloudflared_quick_tunnel_guac.py
+0644 src/cloudflared_quick_tunnel_desktop_session.py /usr/local/libexec/cloudflared_quick_tunnel_desktop_session.py
+0644 src/cloudflared_quick_tunnel_wayland.py /usr/local/libexec/cloudflared_quick_tunnel_wayland.py
 0755 src/cloudflared_quick_tunnel_screen.py /usr/local/bin/tty-desktop
 0644 src/cloudflared_quick_tunnel_terminal.py /usr/local/libexec/cloudflared_quick_tunnel_terminal.py
 0644 src/cloudflared_quick_tunnel_noise.py /usr/local/libexec/cloudflared_quick_tunnel_noise.py
