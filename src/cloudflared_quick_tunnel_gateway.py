@@ -29,6 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cloudflared_quick_tunnel_relay import RelayIdentity, load_identity, publish_relay  # noqa: E402
 from cloudflared_quick_tunnel_noise import MAX_MESSAGE, SecureSocket, SecureTransportError, respond  # noqa: E402
 from cloudflared_quick_tunnel_files import FileError, serve_files  # noqa: E402
+from cloudflared_quick_tunnel_display import desktop_channel, desktop_upgrade  # noqa: E402
 from cloudflared_quick_tunnel_terminal import (  # noqa: E402
     ProtocolError, TerminalSession, control_message, dimensions, resize, start_ssh,
 )
@@ -43,6 +44,7 @@ MAX_KEY_SIZE = 64 * 1024
 SSH = "/usr/bin/ssh"
 SSH_HOST = "127.0.0.1"
 QTTY = "/usr/bin/qtty" if Path(__file__).parent == Path("/usr/libexec") else "/usr/local/bin/qtty"
+TTY_DESKTOP = str(Path(QTTY).with_name("tty-desktop"))
 QTTY_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,31}")
 
 
@@ -120,12 +122,20 @@ def resume_target(request: dict, sessions: dict[str, TerminalSession]) -> tuple[
     return session, offset
 
 
+def authenticated_ssh(session: TerminalSession) -> list[str]:
+    # A missing or stale master must never fall back to a new SSH login.
+    return [SSH, "-F", "none", "-T", "-S", str(session.control_path), "-o", "ControlMaster=no",
+            "-o", "ProxyCommand=false", "-o", "BatchMode=yes", "-l", session.user]
+
+
+def desktop_command(session: TerminalSession) -> list[str]:
+    return [*authenticated_ssh(session), "--", SSH_HOST, TTY_DESKTOP, "serve"]
+
+
 async def files_for_session(wire: SecureSocket, session: TerminalSession, request: dict) -> None:
     if not session.control_path or session.exited or session.ending:
         raise FileError("Sign in to the terminal before browsing files.")
-    # A missing or stale master must never fall back to a new SSH login.
-    args = [SSH, "-F", "none", "-T", "-S", str(session.control_path), "-o", "ControlMaster=no",
-            "-o", "ProxyCommand=false", "-o", "BatchMode=yes", "-l", session.user]
+    args = authenticated_ssh(session)
     cwd = request.get("cwd")
     cwd = cwd.encode() if isinstance(cwd, str) and cwd.startswith("/") and "\x00" not in cwd else None
     name = request.get("qtty")
@@ -269,6 +279,9 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
         ready = {"type": "ready", "v": 1}
         if resumable:
             ready |= {"session": session_id, "resume": session.secret, "files": True}
+            if os.access(TTY_DESKTOP, os.X_OK):
+                ready["desktop"] = True
+                session.upgrade_desktop = lambda attachment: desktop_upgrade(attachment, desktop_command(session))
         return session, session.claim(websocket, 0), ready
 
     async def open_session(websocket: SecureSocket, hello: dict):
@@ -306,6 +319,12 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
             request = control_message(message)
             if request.get("type") == "files":
                 await files_for_session(websocket, owned_session(request, sessions), request)
+                return
+            if request.get("type") == "desktop":
+                session = owned_session(request, sessions)
+                if not session.upgrade_desktop or not session.attachment or session.exited or session.ending:
+                    raise ProtocolError("desktop", "Sign in to a terminal with desktop sharing available.")
+                await desktop_channel(websocket, session.attachment, desktop_command(session))
                 return
             start = {"resume": resume_session, "fork": fork_session}.get(request.get("type"), open_session)
             session, attachment, header = await start(websocket, request)

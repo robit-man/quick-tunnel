@@ -1,0 +1,372 @@
+#!/usr/bin/python3
+"""Opt-in X11 capture and input for the desktop channel of a signed-in TTY."""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+MAX_FRAME = 4 * 1024 * 1024
+MAX_PIXELS = 4096 * 4096
+KEYS = {
+    "ArrowLeft": "Left", "ArrowRight": "Right", "ArrowUp": "Up", "ArrowDown": "Down",
+    "Enter": "Return", "Backspace": "BackSpace", "PageUp": "Prior", "PageDown": "Next",
+    "Space": "space", "Escape": "Escape", "Tab": "Tab", "Home": "Home", "End": "End",
+    "Delete": "Delete", "Insert": "Insert", "CapsLock": "Caps_Lock",
+    "ShiftLeft": "Shift_L", "ShiftRight": "Shift_R", "ControlLeft": "Control_L",
+    "ControlRight": "Control_R", "AltLeft": "Alt_L", "AltRight": "Alt_R",
+    "MetaLeft": "Super_L", "MetaRight": "Super_R",
+    "Minus": "minus", "Equal": "equal", "BracketLeft": "bracketleft",
+    "BracketRight": "bracketright", "Backslash": "backslash", "Semicolon": "semicolon",
+    "Quote": "apostrophe", "Backquote": "grave", "Comma": "comma", "Period": "period",
+    "Slash": "slash",
+}
+
+
+class ScreenError(Exception):
+    pass
+
+
+def setting_file() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "pointblank-tty" / "desktop.json"
+
+
+def read_setting() -> dict:
+    try:
+        value = json.loads(setting_file().read_bytes())
+        if not isinstance(value.get("display"), str) or not re.fullmatch(r":\d+(?:\.\d+)?", value["display"]):
+            raise ValueError
+        if not isinstance(value.get("authority"), str) or not Path(value["authority"]).is_absolute():
+            raise ValueError
+        return value
+    except (OSError, ValueError, AttributeError):
+        raise ScreenError("Desktop sharing is off. Run tty-desktop enable in the host’s X11 session.") from None
+
+
+class Screen:
+    def __init__(self, settings: dict) -> None:
+        try:
+            from PIL import Image
+            from Xlib import X, XK, display
+            from Xlib.ext import composite, xtest
+        except ImportError:
+            raise ScreenError("Install Python Xlib and Pillow on the host.") from None
+        if os.environ.get("XDG_SESSION_TYPE") == "wayland":
+            raise ScreenError("Desktop capture requires an X11 session or a virtual X11 display.")
+        os.environ["XAUTHORITY"] = settings["authority"]
+        try:
+            self.display = display.Display(settings["display"])
+        except Exception:
+            raise ScreenError("Couldn't open the enrolled X11 display. Check the session and X authorization.") from None
+        self.X, self.XK, self.Image, self.xtest, self.composite = X, XK, Image, xtest, composite
+        self.root = self.display.screen().root
+        self.settings = settings
+        self.target = self.root
+        self.sources = {}
+        self.pixmap = None
+        self.redirected = None
+        self.control = False
+        self.pressed = set()
+        self.pressed_codes = {}
+        self.buttons = 0
+        self.size = None
+        self.last_frame = None
+        self.display.set_error_handler(lambda *_: None)
+        self.cursor_available = self.display.has_extension("XFIXES")
+        if self.cursor_available:
+            self.display.xfixes_query_version()
+
+    def extensions(self) -> list[dict]:
+        self.sources = {"desktop": self.root}
+        choices = [{"id": "desktop", "title": "Full desktop"}]
+        if not self.display.has_extension("Composite"):
+            return choices
+        self.display.composite_query_version()
+        clients = self.root.get_full_property(self.display.intern_atom("_NET_CLIENT_LIST"), 0)
+        windows = [self.display.create_resource_object("window", int(w)) for w in clients.value] if clients else (
+            self.root.query_tree().children
+        )
+        for window in windows:
+            try:
+                if window.get_attributes().map_state != self.X.IsViewable:
+                    continue
+                title = window.get_full_property(self.display.intern_atom("_NET_WM_NAME"), 0)
+                name = bytes(title.value).decode(errors="replace") if title else window.get_wm_name()
+                if not isinstance(name, str) or not name.strip():
+                    continue
+                self.sources[str(window.id)] = window
+                choices.append({"id": str(window.id), "title": name[:160]})
+                if len(choices) == 32:
+                    break
+            except Exception:
+                continue  # Applications can close while the list is being read.
+        return choices
+
+    def release(self) -> None:
+        for key in self.pressed:
+            self.xtest.fake_input(self.display, self.X.KeyRelease, key)
+        self.pressed.clear()
+        self.pressed_codes.clear()
+        for bit, button in ((1, 1), (2, 3), (4, 2)):
+            if self.buttons & bit:
+                self.xtest.fake_input(self.display, self.X.ButtonRelease, button)
+        self.buttons = 0
+        self.display.flush()
+
+    def clear_pixmap(self) -> None:
+        if self.pixmap is not None:
+            self.pixmap.free()
+            self.pixmap = None
+        if self.redirected is not None:
+            self.redirected.composite_unredirect_window(self.composite.RedirectAutomatic)
+            self.redirected = None
+
+    def select(self, source: str) -> None:
+        window = self.sources.get(source)
+        if window is None:
+            raise ScreenError("Choose a window from the current list.")
+        self.release()
+        self.clear_pixmap()
+        self.target = window
+        self.size = self.last_frame = None
+
+    def image(self, width: int, quality: int) -> bytes:
+        geometry = self.target.get_geometry()
+        size = geometry.width, geometry.height
+        if min(size) < 1 or size[0] * size[1] > MAX_PIXELS:
+            raise ScreenError("The selected screen is too large to capture.")
+        drawable = self.target
+        if self.target != self.root:
+            if self.target.get_attributes().map_state != self.X.IsViewable:
+                self.clear_pixmap()
+                raise ScreenError("Restore the selected window to keep sharing it.")
+            if self.size != size or self.pixmap is None:
+                self.clear_pixmap()
+                self.target.composite_redirect_window(self.composite.RedirectAutomatic)
+                self.redirected = self.target
+                self.pixmap = self.target.composite_name_window_pixmap()
+                self.display.sync()
+            drawable = self.pixmap
+        self.size = size
+        raw = drawable.get_image(0, 0, *size, self.X.ZPixmap, 0xFFFFFFFF)
+        if not raw or len(raw.data) != size[0] * size[1] * 4:
+            raise ScreenError("The X11 display must use 32-bit pixel storage.")
+        image = self.Image.frombytes("RGB", size, raw.data, "raw", "BGRX")
+        if self.cursor_available:
+            self.draw_cursor(image)
+        image.thumbnail((width, width), self.Image.Resampling.BILINEAR)
+        frame = io.BytesIO()
+        image.save(frame, "JPEG", quality=quality)
+        data = frame.getvalue()
+        if len(data) > MAX_FRAME:
+            raise ScreenError("The encoded frame is too large.")
+        if data == self.last_frame:
+            return b""
+        self.last_frame = data
+        return data
+
+    def draw_cursor(self, image) -> None:
+        try:
+            cursor = self.display.xfixes_get_cursor_image(self.root)
+            if not 0 < cursor.width <= 256 or not 0 < cursor.height <= 256:
+                return
+            origin = self.root.translate_coords(self.target, 0, 0)
+            # XFixes delivers ARGB with premultiplied opacity.
+            pixel = struct.pack(f">{len(cursor.cursor_image)}I", *cursor.cursor_image)
+            overlay = self.Image.frombytes("RGBA", (cursor.width, cursor.height), pixel, "raw", "ARGB")
+            image.paste(overlay, (cursor.x - cursor.xhot - origin.x, cursor.y - cursor.yhot - origin.y), overlay)
+        except (AttributeError, ValueError):
+            pass
+
+    def inside(self, window) -> bool:
+        if self.target == self.root:
+            return True
+        for _ in range(32):
+            if not window or not hasattr(window, "query_tree") or window == self.root:
+                return False
+            if window == self.target:
+                return True
+            window = window.query_tree().parent
+        return False
+
+    def mouse(self, message: dict) -> None:
+        x, y, buttons, wheel = (message.get(k) for k in ("x", "y", "buttons", "wheel"))
+        if any(type(value) not in (int, float) or not 0 <= value <= 1 for value in (x, y)):
+            return
+        if type(buttons) is not int or not 0 <= buttons <= 7 or type(wheel) is not int or wheel not in (-2, -1, 0, 1, 2):
+            return
+        bounds = self.target.get_geometry()
+        origin = self.root.translate_coords(self.target, 0, 0)
+        px = origin.x + min(bounds.width - 1, int(x * bounds.width))
+        py = origin.y + min(bounds.height - 1, int(y * bounds.height))
+        self.xtest.fake_input(self.display, self.X.MotionNotify, root=self.root, x=px, y=py)
+        if not self.pointer_in_target():
+            self.release()
+            return
+        for bit, button in ((1, 1), (2, 3), (4, 2)):
+            if (self.buttons ^ buttons) & bit:
+                self.xtest.fake_input(self.display, self.X.ButtonPress if buttons & bit else self.X.ButtonRelease, button)
+        if wheel:
+            button = {-2: 6, -1: 4, 1: 5, 2: 7}[wheel]
+            self.xtest.fake_input(self.display, self.X.ButtonPress, button)
+            self.xtest.fake_input(self.display, self.X.ButtonRelease, button)
+        self.buttons = buttons
+
+    def pointer_in_target(self) -> bool:
+        # A window manager can reparent the app under a top-level frame.
+        window = self.root
+        for _ in range(32):
+            if window == self.target:
+                return True
+            child = window.query_pointer().child
+            if not child:
+                break
+            window = child
+        return False
+
+    def key(self, message: dict) -> None:
+        code, down = message.get("code"), message.get("down")
+        if not isinstance(code, str) or type(down) is not bool:
+            return
+        if not down and code in self.pressed_codes:
+            key = self.pressed_codes.pop(code)
+            self.pressed.discard(key)
+            self.xtest.fake_input(self.display, self.X.KeyRelease, key)
+            return
+        if not down or not self.inside(self.display.get_input_focus().focus):
+            return
+        name = KEYS.get(code)
+        if re.fullmatch(r"Key[A-Z]|Digit[0-9]", code):
+            name = code[-1].lower()
+        if re.fullmatch(r"F(?:[1-9]|1[0-9]|2[0-4])", code):
+            name = code
+        key = self.display.keysym_to_keycode(self.XK.string_to_keysym(name)) if name else 0
+        if key:
+            self.pressed.add(key)
+            self.pressed_codes[code] = key
+            self.xtest.fake_input(self.display, self.X.KeyPress, key)
+
+    def run(self) -> None:
+        send({"type": "desktop-ready", "sources": self.extensions(), "cursor": self.cursor_available,
+              "control": self.display.has_extension("XTEST")})
+        for line in iter(lambda: sys.stdin.buffer.readline(4097), b""):
+            if len(line) > 4096 or read_setting() != self.settings:
+                raise ScreenError("Desktop sharing was stopped on the host.")
+            message = json.loads(line)
+            kind = message["type"]
+            if kind == "desktop-list":
+                send({"type": "desktop-sources", "sources": self.extensions()})
+            elif kind == "desktop-select":
+                self.select(message.get("source"))
+                send({"type": "desktop-selected", "source": message["source"]})
+            elif kind == "desktop-frame":
+                width, quality = message.get("width"), message.get("quality")
+                if type(width) is not int or not 360 <= width <= 2560 or type(quality) is not int or not 30 <= quality <= 90:
+                    raise ScreenError("Invalid desktop frame parameters.")
+                try:
+                    frame = self.image(width, quality)
+                except ScreenError as problem:
+                    send({"type": "desktop-unavailable", "message": str(problem)})
+                    continue
+                except Exception:
+                    send({"type": "desktop-unavailable", "message": "The selected window is unavailable."})
+                    continue
+                if frame:
+                    send({"type": "desktop-frame", "bytes": len(frame)})
+                    packet(b"f", frame)
+                else:
+                    send({"type": "desktop-unchanged"})
+            elif kind == "desktop-control":
+                self.release()
+                self.control = message.get("enabled") is True and self.display.has_extension("XTEST")
+                if self.control and self.target != self.root:
+                    self.target.configure(stack_mode=self.X.Above)
+                    if not self.inside(self.display.get_input_focus().focus):
+                        self.target.set_input_focus(self.X.RevertToParent, self.X.CurrentTime)
+                    self.display.flush()
+            elif kind == "desktop-release":
+                self.release()
+            elif self.control:
+                if kind == "desktop-pointer":
+                    self.mouse(message)
+                elif kind == "desktop-key":
+                    self.key(message)
+                elif kind == "desktop-text":
+                    text = message.get("text")
+                    if isinstance(text, str) and 0 < len(text) <= 512 and "\0" not in text and self.inside(self.display.get_input_focus().focus):
+                        try:
+                            subprocess.run(["xdotool", "type", "--clearmodifiers", "--delay", "0", "--", text],
+                                           env={**os.environ, "DISPLAY": self.settings["display"]}, check=False,
+                                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+                        except (OSError, subprocess.TimeoutExpired):
+                            send({"type": "desktop-input-error", "message": "Install xdotool for mobile text entry."})
+                self.display.flush()
+
+    def close(self) -> None:
+        try:
+            if self.display.has_extension("XTEST"):
+                self.release()
+            self.clear_pixmap()
+        finally:
+            self.display.close()
+
+
+def packet(kind: bytes, data: bytes) -> None:
+    sys.stdout.buffer.write(struct.pack("!I", len(data) + 1) + kind + data)
+    sys.stdout.buffer.flush()
+
+
+def send(value: dict) -> None:
+    packet(b"j", json.dumps(value).encode())
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("enable", "disable", "serve"))
+    action = parser.parse_args().action
+    if os.geteuid() == 0:
+        raise SystemExit("Use the Unix account that owns the desktop.")
+    if action == "disable":
+        setting_file().unlink(missing_ok=True)
+        print("TTY desktop sharing is off.")
+        return
+    if action == "enable":
+        display = os.environ.get("DISPLAY", "")
+        authority = Path(os.environ.get("XAUTHORITY") or Path.home() / ".Xauthority").resolve()
+        if not re.fullmatch(r":\d+(?:\.\d+)?", display):
+            raise SystemExit("Run tty-desktop enable in the X11 session you want to share.")
+        settings = {"display": display, "authority": str(authority)}
+        try:
+            Screen(settings).close()
+        except ScreenError as problem:
+            raise SystemExit(str(problem)) from None
+        target = setting_file()
+        target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", dir=target.parent, delete=False) as output:
+            json.dump(settings, output)
+        Path(output.name).replace(target)
+        print("TTY desktop sharing enabled for this X11 display.")
+        return
+    screen = None
+    try:
+        screen = Screen(read_setting())
+        screen.run()
+    except ScreenError as problem:
+        send({"type": "desktop-error", "message": str(problem)})
+    except (BrokenPipeError, KeyboardInterrupt):
+        pass
+    finally:
+        if screen is not None:
+            screen.close()
+
+
+if __name__ == "__main__":
+    main()

@@ -174,6 +174,14 @@ Then point the application at `localhost:9000`.
 
 ## TTY Relay
 
+### Remote desktop on Linux
+
+Tray v2.6.0 adds remote desktops and windows on Linux X11. Install Python Xlib, Pillow, and xdotool on the host, then run `tty-desktop enable` as the user in the X11 session you want to share. On Debian or Ubuntu the packages are `python3-xlib`, `python3-pil`, and `xdotool`. A headless host can share an existing virtual X11 display such as Xvfb.
+
+Sign in to SSH in TTY and choose the monitor icon in the pane header. Pick **Full desktop** or a window. **Control** enables mouse, touch, and keyboard input. Touch can tap and drag directly on the screen, and two fingers scroll. The on-screen **Keyboard** button opens mobile text entry. Run `tty-desktop disable` on the host to end access.
+
+Relay sessions start with encrypted desktop traffic over TTY Relay. The host tries to start a temporary Cloudflare Quick Tunnel for the desktop channel. The signed-in SSH connection delivers a one-use Noise key to the browser. The ephemeral endpoint serves only the desktop channel, and TTY returns to Relay if the tunnel fails. Closing the desktop viewer ends its separate connection. Frame resolution and JPEG quality adapt to delivery time. The phone interaction design draws from YesMachine. [YesMachine](https://github.com/robit-man/yesmachine)
+
 ### Files
 
 With tray v2.5.0 or later, sign in to a terminal in [TTY](https://tty.pointblankllc.com/), then select the folder icon in its pane. The explorer reuses that SSH login and requires the OpenSSH SFTP subsystem. It opens in the current qtty directory or the directory reported by the shell, and falls back to the SSH home directory when neither supplies a usable path.

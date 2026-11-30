@@ -151,11 +151,16 @@ class Attachment:
     def __init__(self, websocket, position: int) -> None:
         self.websocket = websocket
         self.position = position
+        self.closed = asyncio.Event()
+        self.desktop_channels = 0
+        self.desktop_ready = 0
+        self.upgrade_task = None
 
 
 class TerminalSession:
     def __init__(self, user: str, pid: int, fd: int, resumable: bool, on_closed: Callable[[], None]) -> None:
         self.user = user
+        self.upgrade_desktop = None
         self.pid = pid
         self.fd = fd
         self.resumable = resumable
@@ -278,6 +283,12 @@ class TerminalSession:
             elif kind == "bye" and self.resumable:
                 self.ending = True
                 return
+            elif kind == "desktop-upgrade" and self.upgrade_desktop:
+                if attachment.desktop_ready and (attachment.upgrade_task is None or attachment.upgrade_task.done()):
+                    attachment.upgrade_task = asyncio.create_task(self.upgrade_desktop(attachment))
+            elif kind == "desktop-upgrade-cancel" and self.upgrade_desktop:
+                if attachment.upgrade_task is not None:
+                    attachment.upgrade_task.cancel()
             else:
                 raise ProtocolError("bad_request", "Expected a terminal resize message")
 
@@ -317,6 +328,9 @@ class TerminalSession:
             self.ending = True
             raise
         finally:
+            attachment.closed.set()
+            if attachment.upgrade_task is not None:
+                tasks.append(attachment.upgrade_task)
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
