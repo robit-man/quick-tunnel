@@ -333,6 +333,10 @@ class Tray:
 
 
 def main() -> int:
+    if not WINDOWS and "TTY_ASKPASS_SOCKET" in os.environ:
+        from cloudflared_quick_tunnel_askpass import main as askpass
+
+        return askpass()
     if sys.argv[1:2] == ["--tty-desktop"] and not WINDOWS:
         from cloudflared_quick_tunnel_screen import main as desktop_setup
 
@@ -355,6 +359,7 @@ def main() -> int:
             assert (BUNDLE / "wsl" / "cloudflared_quick_tunnel_guac.py").is_file()
             assert (BUNDLE / "wsl" / "cloudflared_quick_tunnel_desktop_session.py").is_file()
             assert (BUNDLE / "wsl" / "cloudflared_quick_tunnel_wayland.py").is_file()
+            assert (BUNDLE / "wsl" / "cloudflared_quick_tunnel_askpass.py").is_file()
         else:
             from cloudflared_quick_tunnel_gateway import publish_relay, respond
             from cloudflared_quick_tunnel_screen import main as desktop_provider

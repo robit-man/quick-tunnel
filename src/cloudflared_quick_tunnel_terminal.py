@@ -79,7 +79,7 @@ def resize(fd: int, cols: int, rows: int) -> None:
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
 
-def start_ssh(command: list[str], cols: int, rows: int) -> tuple[int, int]:
+def start_ssh(command: list[str], cols: int, rows: int, env=None) -> tuple[int, int]:
     master, slave = os.openpty()
     try:
         resize(slave, cols, rows)
@@ -105,7 +105,7 @@ def start_ssh(command: list[str], cols: int, rows: int) -> tuple[int, int]:
             os.close(slave)
             for sig in (signal.SIGPIPE, signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
                 signal.signal(sig, signal.SIG_DFL)
-            os.execv(command[0], command)
+            os.execve(command[0], command, os.environ if env is None else env)
         except OSError:
             os._exit(126)
     os.close(slave)
@@ -169,6 +169,7 @@ class TerminalSession:
         self.connected_at = datetime.now(timezone.utc).isoformat()
         self.client_ip: str | None = None
         self.control_path = None  # OpenSSH master socket that forks reuse.
+        self.password_host_key = None
         self.buffer = bytearray()
         self.base = 0  # Absolute output offset of buffer[0].
         self.received = 0  # Input bytes written to the PTY.

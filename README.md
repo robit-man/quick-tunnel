@@ -174,6 +174,10 @@ Then point the application at `localhost:9000`.
 
 ## TTY Relay
 
+### Passkey quick reconnect
+
+TTY can remember a password-authenticated login per host on tray v2.8.0 or newer. Enable **Remember this SSH login with a passkey** in TTY’s Connect dialog. The tray pins one locally configured SSH host key and lets OpenSSH request a password through a private, one-use helper. TTY saves the login only after OpenSSH has authenticated. If the SSH host key changes, TTY asks for a new verified enrollment. Hosts using public-key authentication or keyboard-interactive MFA continue through the ordinary SSH login flow.
+
 ### Remote desktop
 
 With tray v2.7.2, sign in to TTY with the Unix account that owns the unlocked Linux desktop and select **Desktop**. The installer adds the capture dependencies and the updated helper discovers the local desktop when the viewer opens.

@@ -65,10 +65,18 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         listening = asyncio.get_running_loop().create_future()
         print_patch = patch.object(gateway, "print", create=True, side_effect=lambda port, **kw: listening.set_result(port))
         identity_patch = patch.object(gateway, "stage_identity", return_value=None)
+        pin_patch = patch.object(gateway, "password_host_key", return_value=(
+            Path(directory.name) / "password-host", "ssh-ed25519", "SHA256:" + "A" * 43,
+        ))
+        helper_patch = patch.object(gateway, "askpass_path", return_value="/test/askpass")
         self.addCleanup(print_patch.stop)
         self.addCleanup(identity_patch.stop)
+        self.addCleanup(pin_patch.stop)
+        self.addCleanup(helper_patch.stop)
         print_patch.start()
         identity_patch.start()
+        pin_patch.start()
+        helper_patch.start()
         self.control, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         self.control.setblocking(False)
         self.addCleanup(self.control.close)
@@ -113,6 +121,13 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(closed.exception.code, 1008)
             start_ssh.assert_not_called()
         self.assertEqual((await self.request("list"))["sessions"], [])
+
+    async def test_saved_password_host_key_mismatch_never_starts_ssh(self) -> None:
+        with patch.object(gateway, "start_ssh") as start_ssh:
+            async with self.secure_connection() as wire:
+                await wire.send(self.hello(auth="password", hostKey="SHA256:" + "B" * 43))
+                self.assertEqual(json.loads(await wire.recv())["code"], "ssh_host")
+            start_ssh.assert_not_called()
 
     async def test_invalid_login_parameters_never_start_ssh(self) -> None:
         with patch.object(gateway, "start_ssh") as start_ssh:

@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -47,6 +48,7 @@ SSH_HOST = "127.0.0.1"
 QTTY = "/usr/bin/qtty" if Path(__file__).parent == Path("/usr/libexec") else "/usr/local/bin/qtty"
 TTY_DESKTOP = str(Path(QTTY).with_name("tty-desktop"))
 QTTY_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,31}")
+PASSWORD_HOST_ALIAS = "tty-verified-host"
 
 
 class TerminalProtocol(WebSocketServerProtocol):
@@ -254,6 +256,124 @@ def stage_host_keys(directory: Path) -> Path:
     return known_hosts
 
 
+def password_host_key(directory: Path, known_hosts: Path):
+    """Pin a single locally configured public key for password enrollment."""
+    algorithms = {
+        "ssh-ed25519": "ssh-ed25519", "ecdsa-sha2-nistp256": "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384": "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521": "ecdsa-sha2-nistp521",
+        "ssh-rsa": "rsa-sha2-512,rsa-sha2-256",
+    }
+    keys = {}
+    for line in known_hosts.read_text(encoding="ascii").splitlines():
+        fields = line.split()
+        if len(fields) >= 3 and fields[1] in algorithms:
+            keys.setdefault(fields[1], fields[2])
+    for kind, algorithm in algorithms.items():
+        value = keys.get(kind)
+        if not value:
+            continue
+        try:
+            public_key = base64.b64decode(value, validate=True)
+        except ValueError:
+            continue
+        if not public_key:
+            continue
+        pinned = directory / "password-host"
+        pinned.write_text(f"{PASSWORD_HOST_ALIAS} {kind} {value}\n", encoding="ascii")
+        fingerprint = base64.b64encode(hashlib.sha256(public_key).digest()).decode("ascii").rstrip("=")
+        return pinned, algorithm, "SHA256:" + fingerprint
+    return None
+
+
+def askpass_path() -> str | None:
+    if sys.platform == "darwin" and getattr(sys, "frozen", False):
+        return sys.executable
+    helper = Path(__file__).with_name("cloudflared_quick_tunnel_askpass.py")
+    return str(helper) if os.access(helper, os.X_OK) else None
+
+
+async def authenticate_password(websocket, user, host_key, helper, launch):
+    pinned, algorithm, fingerprint = host_key
+    token = secrets.token_bytes(32)
+    prompt = asyncio.get_running_loop().create_future()
+    session = None
+
+    async def receive_helper(reader, writer):
+        try:
+            secret = await asyncio.wait_for(reader.readexactly(len(token)), 2)
+            if not prompt.done() and secrets.compare_digest(secret, token):
+                prompt.set_result(writer)
+                return
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError, OSError):
+            pass
+        writer.close()
+
+    async def wait_for_ssh(check, message):
+        while not check():
+            if session.exited:
+                raise ProtocolError("ssh_auth", message)
+            await asyncio.sleep(.05)
+
+    with tempfile.TemporaryDirectory(prefix="tty-auth-", dir="/tmp") as directory:
+        path = str(Path(directory) / "ssh")
+        listener = await asyncio.start_unix_server(receive_helper, path=path)
+        try:
+            env = {
+                **os.environ, "SSH_ASKPASS": helper, "SSH_ASKPASS_REQUIRE": "force",
+                "TTY_ASKPASS_SOCKET": path, "TTY_ASKPASS_TOKEN": token.hex(),
+                "TTY_ASKPASS_PROMPT": f"{user}@{PASSWORD_HOST_ALIAS}'s password: ",
+            }
+            options = [
+                "-o", f"GlobalKnownHostsFile={pinned}", "-o", "UserKnownHostsFile=none",
+                "-o", f"HostKeyAlias={PASSWORD_HOST_ALIAS}", "-o", f"HostKeyAlgorithms={algorithm}",
+                "-o", "PreferredAuthentications=password", "-o", "PasswordAuthentication=yes",
+                "-o", "NumberOfPasswordPrompts=1",
+            ]
+            session, ready = launch(options, env)
+            # OpenSSH requests a password only after verifying the pinned host key.
+            await asyncio.wait_for(wait_for_ssh(
+                prompt.done, "The host did not accept password authentication.",
+            ), 12)
+            challenge = secrets.token_urlsafe(24)
+            await websocket.send(json.dumps({
+                "type": "ssh-password", "challenge": challenge, "hostKey": fingerprint,
+            }))
+            request = control_message(await asyncio.wait_for(websocket.recv(), 75))
+            password = request.get("password")
+            if request.get("type") != "ssh-password" or request.get("challenge") != challenge or not isinstance(password, str):
+                raise ProtocolError("ssh_auth", "Invalid SSH password response.")
+            try:
+                value = password.encode("utf-8")
+            except UnicodeError:
+                value = b""
+            if not 1 <= len(value) <= 1024 or any(byte in value for byte in (b"\0", b"\r", b"\n")):
+                raise ProtocolError("ssh_auth", "The SSH password cannot be sent.")
+            writer = prompt.result()
+            writer.write(value + b"\n")
+            await asyncio.wait_for(writer.drain(), 3)
+            writer.close()
+            del request, password, value
+            # The private ControlMaster listener is created after SSH user authentication succeeds.
+            await asyncio.wait_for(wait_for_ssh(
+                session.control_path.is_socket, "SSH rejected the password.",
+            ), 12)
+            session.password_host_key = fingerprint
+            return session, ready | {"auth": "password", "hostKey": fingerprint}
+        except BaseException as problem:
+            if session is not None:
+                await session.close()
+            if isinstance(problem, asyncio.TimeoutError):
+                raise ProtocolError("ssh_auth", "SSH authentication timed out.") from None
+            raise
+        finally:
+            listener.close()
+            await listener.wait_closed()
+            if not prompt.done():
+                prompt.cancel()
+            elif not prompt.cancelled():
+                prompt.result().close()
+
+
 async def process_request(path, _headers):
     if path != "/ws/v2":
         return HTTPStatus.NOT_FOUND, [], b"Not found\n"
@@ -264,6 +384,8 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
     psk = base64.urlsafe_b64decode(token + "=")
     identity = stage_identity(directory)
     known_hosts = stage_host_keys(directory)
+    helper = askpass_path()
+    password_target = password_host_key(directory, known_hosts) if helper else None
     command = [
         SSH, "-F", "none", "-tt", "-e", "none",
         "-o", "StrictHostKeyChecking=yes",
@@ -278,7 +400,7 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
     ]
     sessions: dict[str, TerminalSession] = {}
 
-    def launch(websocket, user, cols, rows, remote, resumable, control):
+    def launch(user, cols, rows, remote, resumable, control, options=(), env=None):
         if len(sessions) >= MAX_SESSIONS:
             raise ProtocolError("busy", "Too many terminal sessions", 1013)
         session_id = secrets.token_hex(16)
@@ -286,7 +408,8 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
         # authentication. If the master is gone, ssh simply asks again.
         control = control or directory / f"cm-{session_id}"
         multiplex = ["-o", "ControlMaster=auto", "-o", f"ControlPath={control}", "-o", "ControlPersist=60"]
-        pid, fd = start_ssh([*command, *multiplex, "-l", user, "--", SSH_HOST, *remote], cols, rows)
+        args = [command[0], *options, *command[1:], *multiplex, "-l", user, "--", SSH_HOST, *remote]
+        pid, fd = start_ssh(args, cols, rows, env=env) if env else start_ssh(args, cols, rows)
         session = sessions[session_id] = TerminalSession(
             user, pid, fd, resumable, lambda: sessions.pop(session_id, None),
         )
@@ -298,22 +421,40 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
                 ready["desktop"] = True
                 session.upgrade_desktop = lambda attachment: desktop_upgrade(
                     attachment, desktop_command(session, attachment.desktop_provider))
-        return session, session.claim(websocket, 0), ready
+        return session, ready
 
     async def open_session(websocket: SecureSocket, hello: dict):
         user, cols, rows = login_parameters(hello)
-        return launch(websocket, user, cols, rows, remote_command(hello), hello.get("resume") is True, None)
+        remote = remote_command(hello)
+        resumable = hello.get("resume") is True
+        if hello.get("auth") == "password":
+            if not password_target:
+                raise ProtocolError("ssh_auth", "This tray cannot verify an SSH host key for quick reconnect.")
+            expected = hello.get("hostKey")
+            if expected is not None and expected != password_target[2]:
+                raise ProtocolError("ssh_host", "The SSH host key changed. Verify the host before saving a new login.")
+            session, ready = await authenticate_password(
+                websocket, user, password_target, helper,
+                lambda options, env: launch(user, cols, rows, remote, resumable, None, options, env),
+            )
+        else:
+            session, ready = launch(user, cols, rows, remote, resumable, None)
+        return session, session.claim(websocket, 0), ready
 
     async def fork_session(websocket: SecureSocket, request: dict):
         parent = owned_session(request, sessions)
         cols, rows = dimensions(request)
-        return launch(websocket, parent.user, cols, rows, remote_command(request), True, parent.control_path)
+        session, ready = launch(parent.user, cols, rows, remote_command(request), True, parent.control_path)
+        return session, session.claim(websocket, 0), ready
 
     async def resume_session(websocket: SecureSocket, request: dict):
         session, offset = resume_target(request, sessions)
         resize(session.fd, *dimensions(request))
         attachment = session.claim(websocket, offset)
         resumed = {"type": "resumed", "v": 1, "in": session.received, "offset": attachment.position}
+        if session.password_host_key:
+            resumed |= {"auth": "password", "hostKey": session.password_host_key, "files": True,
+                        "desktop": bool(session.upgrade_desktop)}
         return session, attachment, resumed
 
     async def handle(relay: TerminalProtocol) -> None:

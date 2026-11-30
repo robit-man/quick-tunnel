@@ -219,6 +219,7 @@ printf '%s\n' "$revision" > "$stage/revision"
 cat > "$manifest" <<'FILES'
 0755 src/cloudflared_quick_tunnel_daemon.py /usr/local/libexec/cloudflared-quick-tunnel-daemon
 0644 src/cloudflared_quick_tunnel_gateway.py /usr/local/libexec/cloudflared_quick_tunnel_gateway.py
+0755 src/cloudflared_quick_tunnel_askpass.py /usr/local/libexec/cloudflared_quick_tunnel_askpass.py
 0644 src/cloudflared_quick_tunnel_files.py /usr/local/libexec/cloudflared_quick_tunnel_files.py
 0644 src/cloudflared_quick_tunnel_display.py /usr/local/libexec/cloudflared_quick_tunnel_display.py
 0644 src/cloudflared_quick_tunnel_guac.py /usr/local/libexec/cloudflared_quick_tunnel_guac.py
