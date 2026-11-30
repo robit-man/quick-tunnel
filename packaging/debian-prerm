@@ -2,6 +2,7 @@
 set -eu
 
 if [ "${1:-}" = remove ] && [ -d /run/systemd/system ]; then
+    deb-systemd-invoke stop cloudflared-quick-tunnel-auto-update.timer cloudflared-quick-tunnel-auto-update.service
     deb-systemd-invoke --user stop cloudflared-quick-tunnel-indicator.service
     deb-systemd-invoke stop cloudflared-quick-tunnel.service
 fi

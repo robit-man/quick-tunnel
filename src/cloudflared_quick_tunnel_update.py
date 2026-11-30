@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import json
 import os
@@ -15,23 +16,39 @@ import sys
 import tarfile
 import tempfile
 from pathlib import Path
+from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 REPOSITORY = "robit-man/cloudflared-quick-tunnel-tray"
 COMMIT_URL = f"https://api.github.com/repos/{REPOSITORY}/commits/main"
 ARCHIVE_URL = f"https://codeload.github.com/{REPOSITORY}/tar.gz"
+RELEASE_URL = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"
+ASSET_URL = f"https://github.com/{REPOSITORY}/releases/download"
+DEB_PACKAGE = "cloudflared-quick-tunnel-tray"
 INSTALLED_REVISION = Path("/usr/local/share/cloudflared-quick-tunnel/revision")
 BROKER_SOCKET = "/run/cloudflared-quick-tunnel/control.sock"
 CTL = "/usr/local/bin/cloudflared-quick-tunnelctl"
+PACKAGE_CTL = "/usr/bin/cloudflared-quick-tunnelctl"
 REVISION = re.compile(r"[0-9a-f]{40}")
 ARCHIVE_LIMIT = 8 * 1024 * 1024
 SOURCE_LIMIT = 32 * 1024 * 1024
+PACKAGE_LIMIT = 128 * 1024 * 1024
 
 
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+class ReleaseAssetRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urlsplit(newurl)
+        if (target.scheme != "https" or target.netloc not in {
+            "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"
+        }):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def download(url: str, maximum: int, accept: str) -> bytes:
@@ -102,7 +119,7 @@ def install_latest() -> None:
         subprocess.run(["/bin/sh", str(project / "install.sh")], cwd=project, check=True)
 
 
-def tunnel_slots() -> list[dict]:
+def tunnel_slots(*, strict=False) -> list[dict]:
     """Every user's tunnel, from the broker. Empty if the broker is down."""
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
@@ -116,13 +133,19 @@ def tunnel_slots() -> list[dict]:
                     break
                 data.extend(chunk)
         reply = json.loads(bytes(data).split(b"\n", 1)[0])
+    except FileNotFoundError:
+        return []
     except (OSError, ValueError):
+        if strict:
+            raise ValueError("Could not check the broker for attached sessions.") from None
         return []
     slots = reply.get("slots") if isinstance(reply, dict) and reply.get("ok") else None
+    if strict and (not isinstance(slots, list) or any(not isinstance(slot, dict) for slot in slots)):
+        raise ValueError("The broker returned an invalid session list.")
     return [slot for slot in slots if isinstance(slot, dict)] if isinstance(slots, list) else []
 
 
-def restore_command(slot: dict) -> list[str] | None:
+def restore_command(slot: dict, ctl=CTL) -> list[str] | None:
     """The ctl command that starts SLOT's tunnel again as its owner."""
     user, mode, port = slot.get("owner_user"), slot.get("mode"), slot.get("port")
     if slot.get("state") not in ("starting", "ready") or not isinstance(user, str) or not user:
@@ -138,7 +161,26 @@ def restore_command(slot: dict) -> list[str] | None:
         target = ["--port", str(port)]
     else:
         return None
-    return [runuser, "-u", user, "--", CTL, "start", *target]
+    return [runuser, "-u", user, "--", ctl, "start", *target]
+
+
+def have_attached_sessions(label, slots):
+    busy = sorted({slot.get("owner_user", "?") for slot in slots
+                   if any(item.get("attached", True) for item in slot.get("browser_sessions") or [])})
+    if busy:
+        print(f"Update {label} is waiting: a browser terminal is attached for {', '.join(busy)}.", flush=True)
+    return bool(busy)
+
+
+def restore_tunnels(slots, ctl=CTL):
+    for slot in slots:
+        command = restore_command(slot, ctl)
+        if not command:
+            continue
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE, timeout=90, check=False)
+        state = "restored" if result.returncode == 0 else f"not restored ({result.stderr.decode(errors='replace').strip()[:200]})"
+        print(f"Tunnel for {command[2]} {state}.", flush=True)
 
 
 def install_when_idle() -> None:
@@ -153,20 +195,79 @@ def install_when_idle() -> None:
     if revision == installed_revision():
         return
     slots = tunnel_slots()
-    busy = sorted({slot.get("owner_user", "?") for slot in slots
-                   if any(item.get("attached", True) for item in slot.get("browser_sessions") or [])})
-    if busy:
-        print(f"Update {revision[:8]} is waiting: a browser terminal is attached for {', '.join(busy)}.",
-              flush=True)
+    if have_attached_sessions(revision[:8], slots):
         return
-    restore = [command for command in map(restore_command, slots) if command]
     install_latest()
-    for command in restore:
-        # A failed restore leaves that tunnel stopped; the owner can start it from the tray.
-        result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.PIPE, timeout=90, check=False)
-        state = "restored" if result.returncode == 0 else f"not restored ({result.stderr.decode(errors='replace').strip()[:200]})"
-        print(f"Tunnel for {command[2]} {state}.", flush=True)
+    restore_tunnels(slots)
+
+
+def latest_package(arch):
+    release = json.loads(download(RELEASE_URL, 512 * 1024, "application/vnd.github+json"))
+    if not isinstance(release, dict) or release.get("draft") or release.get("prerelease"):
+        raise ValueError("GitHub did not return a published stable release.")
+    tag = release.get("tag_name")
+    if not isinstance(tag, str) or not re.fullmatch(r"v\d+\.\d+\.\d+", tag, flags=re.ASCII):
+        raise ValueError("GitHub returned an invalid release tag.")
+    name = f"quick-tunnel-tray-linux-{arch}.deb"
+    entries = release.get("assets")
+    asset = next((entry for entry in entries if isinstance(entry, dict) and entry.get("name") == name),
+                 None) if isinstance(entries, list) else None
+    size, digest = (asset.get("size"), asset.get("digest")) if asset else (None, None)
+    if type(size) is not int or not 0 < size <= PACKAGE_LIMIT or not isinstance(digest, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
+        raise ValueError(f"GitHub did not publish a SHA-256 digest for {name}.")
+    return tag[1:], name, size, digest[7:]
+
+
+def fetch_package(version, target, size, digest):
+    request = Request(f"{ASSET_URL}/v{version}/{target.name}", headers={"User-Agent": DEB_PACKAGE})
+    checksum = hashlib.sha256()
+    remaining = size
+    with build_opener(ReleaseAssetRedirect()).open(request, timeout=30) as response, target.open("xb") as package:
+        while chunk := response.read(min(65536, remaining + 1)):
+            remaining -= len(chunk)
+            if remaining < 0:
+                raise ValueError("The Debian package exceeds the published size.")
+            checksum.update(chunk)
+            package.write(chunk)
+    if remaining or checksum.hexdigest() != digest:
+        raise ValueError("The Debian package failed SHA-256 verification.")
+
+
+def install_package_when_idle():
+    if os.geteuid() != 0:
+        raise PermissionError("Installation requires administrator authorization")
+    status = subprocess.check_output(
+        ["/usr/bin/dpkg-query", "-W", "-f=${db:Status-Status}\t${Version}", DEB_PACKAGE], text=True
+    ).strip().split("\t")
+    if len(status) != 2 or status[0] != "installed":
+        raise ValueError("The tray is not installed as a Debian package.")
+    arch = subprocess.check_output(["/usr/bin/dpkg", "--print-architecture"], text=True).strip()
+    if arch not in ("amd64", "arm64"):
+        raise ValueError(f"No Debian package published for {arch}.")
+    version, name, size, digest = latest_package(arch)
+    newer = subprocess.run(["/usr/bin/dpkg", "--compare-versions", version, "gt", status[1]], check=False)
+    if newer.returncode == 1:
+        return
+    newer.check_returncode()
+    if have_attached_sessions(version, tunnel_slots(strict=True)):
+        return
+    with tempfile.TemporaryDirectory(prefix="tty-package-", dir="/var/tmp") as directory:
+        package = Path(directory) / name
+        fetch_package(version, package, size, digest)
+        fields = subprocess.check_output(
+            ["/usr/bin/dpkg-deb", "--show", "--showformat=${Package}\t${Version}\t${Architecture}", str(package)],
+            text=True,
+        ).split("\t")
+        if fields != [DEB_PACKAGE, version, arch]:
+            raise ValueError("Downloaded Debian package metadata does not match the release.")
+        slots = tunnel_slots(strict=True)
+        if have_attached_sessions(version, slots):
+            return
+        print(f"Installing Cloudflare Quick Tunnel package {version}.", flush=True)
+        os.chmod(directory, 0o755)
+        subprocess.run(["/usr/bin/apt-get", "install", "-y", str(package)], check=True,
+                       stdin=subprocess.DEVNULL, env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"})
+    restore_tunnels(slots, PACKAGE_CTL)
 
 
 def main() -> int:
@@ -176,12 +277,15 @@ def main() -> int:
     mode.add_argument("--install", action="store_true", help="install the latest revision as root")
     mode.add_argument("--auto", action="store_true",
                       help="install the latest revision as root when no browser terminal is attached")
+    mode.add_argument("--auto-package", action="store_true", help="install the latest Debian release while idle")
     args = parser.parse_args()
     try:
         if args.check:
             print(json.dumps({"installed": installed_revision(), "latest": latest_revision()}))
         elif args.auto:
             install_when_idle()
+        elif args.auto_package:
+            install_package_when_idle()
         else:
             install_latest()
     except (OSError, ValueError, tarfile.TarError, subprocess.SubprocessError) as exc:

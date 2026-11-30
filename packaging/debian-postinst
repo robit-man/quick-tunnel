@@ -3,6 +3,7 @@ set -eu
 
 broker=cloudflared-quick-tunnel.service
 tray=cloudflared-quick-tunnel-indicator.service
+timer=cloudflared-quick-tunnel-auto-update.timer
 
 if [ "${1:-}" = configure ]; then
     if deb-systemd-helper was-enabled "$broker"; then
@@ -11,6 +12,7 @@ if [ "${1:-}" = configure ]; then
         deb-systemd-helper update-state "$broker" >/dev/null
     fi
     deb-systemd-helper --user enable "$tray" >/dev/null
+    deb-systemd-helper update-state "$timer" >/dev/null
     if [ -d /run/systemd/system ]; then
         if [ -n "${2:-}" ]; then
             /usr/bin/python3 -I /usr/libexec/cloudflared_quick_tunnel_relay_settings.py

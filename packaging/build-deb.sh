@@ -9,10 +9,10 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/DEBIAN" "$output"
 
-# Use the source installer's file list. Apt owns updates to this installation.
+# Use the source installer's file list and point the timer at Debian releases.
 while read -r mode source destination; do
     case "$source" in
-        *update*|revision) continue ;;
+        systemd/cloudflared-quick-tunnel-update.service|revision) continue ;;
     esac
     case "$destination" in
         /usr/local/*) destination=/usr/${destination#/usr/local/} ;;
@@ -20,7 +20,7 @@ while read -r mode source destination; do
     esac
     mkdir -p "$stage$(dirname "$destination")"
     case "$source" in
-        systemd/*) sed 's@/usr/local/@/usr/@g' "$source" > "$stage$destination" ;;
+        systemd/*) sed -e 's@/usr/local/@/usr/@g' -e 's@ --auto$@ --auto-package@' "$source" > "$stage$destination" ;;
         *) cp "$source" "$stage$destination" ;;
     esac
     chmod "$mode" "$stage$destination"

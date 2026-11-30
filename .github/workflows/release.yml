@@ -41,6 +41,9 @@ jobs:
           test -f package/usr/libexec/cloudflared_quick_tunnel_guac.py
           test -f package/usr/libexec/cloudflared_quick_tunnel_wayland.py
           test -x package/usr/libexec/cloudflared_quick_tunnel_askpass.py
+          test -x package/usr/libexec/cloudflared-quick-tunnel-update
+          test -f package/usr/lib/systemd/system/cloudflared-quick-tunnel-auto-update.timer
+          grep -q -- '--auto-package' package/usr/lib/systemd/system/cloudflared-quick-tunnel-auto-update.service
           test -x package/usr/bin/tty-desktop
           package/usr/bin/tty-desktop --help | grep -- enable-rdp
           test -f package/usr/libexec/cloudflared_quick_tunnel_relay_settings.py

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import io
+import hashlib
+import json
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -130,3 +133,45 @@ class AutomaticUpdateTests(unittest.TestCase):
                     slot("roko", mode="native", port=70000)):
             with self.subTest(slot=bad):
                 self.assertIsNone(update.restore_command(bad))
+
+
+class PackageUpdateTests(unittest.TestCase):
+    def test_release_requires_a_digest_for_the_requested_architecture(self) -> None:
+        release = {
+            "tag_name": "v2.8.1",
+            "assets": [{"name": "quick-tunnel-tray-linux-amd64.deb", "size": 512, "digest": "sha256:" + "c" * 64}],
+        }
+        with patch.object(update, "download", return_value=json.dumps(release).encode()):
+            self.assertEqual(update.latest_package("amd64"), ("2.8.1", "quick-tunnel-tray-linux-amd64.deb", 512, "c" * 64))
+            with self.assertRaisesRegex(ValueError, "digest"):
+                update.latest_package("arm64")
+
+    def test_package_stream_is_verified_before_installation(self) -> None:
+        content = b"test Debian package"
+        digest = hashlib.sha256(content).hexdigest()
+        with tempfile.TemporaryDirectory() as directory, patch.object(update, "build_opener") as opener:
+            target = Path(directory) / "test.deb"
+            opener.return_value.open.return_value = io.BytesIO(content)
+            update.fetch_package("2.8.1", target, len(content), digest)
+            self.assertEqual(target.read_bytes(), content)
+            target.unlink()
+            opener.return_value.open.return_value = io.BytesIO(content + b"unexpected")
+            with self.assertRaisesRegex(ValueError, "published size"):
+                update.fetch_package("2.8.1", target, len(content), digest)
+
+    def test_dpkg_upgrade_rechecks_for_a_terminal_attached_during_download(self) -> None:
+        busy = slot("shuttle", sessions=[{"attached": True}])
+        with (
+            patch.object(update.os, "geteuid", return_value=0),
+            patch.object(update, "latest_package", return_value=("2.8.1", "test.deb", 512, "d" * 64)),
+            patch.object(update, "fetch_package") as fetch,
+            patch.object(update, "tunnel_slots", side_effect=[[], [busy]]) as slots,
+            patch.object(update.subprocess, "check_output",
+                         side_effect=["installed\t2.5.0", "amd64", "cloudflared-quick-tunnel-tray\t2.8.1\tamd64"]),
+            patch.object(update.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run,
+            patch("builtins.print"),
+        ):
+            update.install_package_when_idle()
+        fetch.assert_called_once()
+        self.assertEqual(slots.call_count, 2)
+        run.assert_called_once_with(["/usr/bin/dpkg", "--compare-versions", "2.8.1", "gt", "2.5.0"], check=False)
