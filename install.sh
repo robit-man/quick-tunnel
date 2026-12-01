@@ -79,7 +79,7 @@ try:
 except (ImportError, ValueError) as exc:
     sys.exit(f"Could not load GTK or AppIndicator bindings ({exc}). Run ./setup.sh to install dependencies.")
 
-for component in ("daemon", "gateway", "noise", "terminal", "qtty", "qtty_holder", "ctl", "indicator", "update", "qr", "relay_settings", "files", "display", "screen", "guac"):
+for component in ("daemon", "gateway", "noise", "terminal", "qtty", "qtty_holder", "wssh", "ctl", "indicator", "update", "qr", "relay_settings", "files", "display", "screen", "guac"):
     path = Path(sys.argv[1], "src", f"cloudflared_quick_tunnel_{component}.py")
     compile(path.read_bytes(), str(path), "exec")
 PY
@@ -237,6 +237,7 @@ cat > "$manifest" <<'FILES'
 0644 revision /usr/local/share/cloudflared-quick-tunnel/revision
 0755 src/cloudflared_quick_tunnel_ctl.py /usr/local/bin/cloudflared-quick-tunnelctl
 0755 src/cloudflared_quick_tunnel_qtty.py /usr/local/bin/qtty
+0755 src/cloudflared_quick_tunnel_wssh.py /usr/local/bin/wssh
 0755 src/cloudflared_quick_tunnel_indicator.py /usr/local/bin/cloudflared-quick-tunnel-indicator
 0644 systemd/cloudflared-quick-tunnel.service /etc/systemd/system/cloudflared-quick-tunnel.service
 0644 systemd/cloudflared-quick-tunnel-update.service /etc/systemd/system/cloudflared-quick-tunnel-update.service

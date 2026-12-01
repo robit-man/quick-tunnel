@@ -23,13 +23,18 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
       - name: Build Debian package
         env:
           GH_TOKEN: ${{ github.token }}
           ARCH: ${{ matrix.arch }}
         run: |
           bash packaging/fetch-cloudflared.sh "cloudflared-linux-$ARCH" vendor
-          bash packaging/build-deb.sh "${VERSION#v}" "$ARCH" "vendor/cloudflared-linux-$ARCH" release
+          bash packaging/build-wssh.sh vendor/wssh
+          python3 tests/wssh-workspace-live.py vendor/wssh/wssh-ui
+          bash packaging/build-deb.sh "${VERSION#v}" "$ARCH" "vendor/cloudflared-linux-$ARCH" release vendor/wssh
           dpkg-deb --info "release/quick-tunnel-tray-linux-$ARCH.deb"
           dpkg-deb --extract "release/quick-tunnel-tray-linux-$ARCH.deb" package
           package/usr/libexec/cloudflared-quick-tunnel-cloudflared --version
@@ -45,6 +50,8 @@ jobs:
           test -f package/usr/lib/systemd/system/cloudflared-quick-tunnel-auto-update.timer
           grep -q -- '--auto-package' package/usr/lib/systemd/system/cloudflared-quick-tunnel-auto-update.service
           test -x package/usr/bin/tty-desktop
+          test -x package/usr/libexec/wssh-ui
+          package/usr/bin/wssh --help | grep -- --raw
           package/usr/bin/tty-desktop --help | grep -- enable-rdp
           test -f package/usr/libexec/cloudflared_quick_tunnel_relay_settings.py
           test -f package/usr/libexec/cloudflared_quick_tunnel_qr.py

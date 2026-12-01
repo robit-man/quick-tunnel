@@ -28,6 +28,7 @@ rm -f \
     /usr/local/libexec/cloudflared_quick_tunnel_terminal.py \
     /usr/local/libexec/cloudflared_quick_tunnel_qtty_holder.py \
     /usr/local/bin/qtty \
+    /usr/local/bin/wssh \
     /usr/local/libexec/cloudflared-quick-tunnel-update \
     /usr/local/share/cloudflared-quick-tunnel/revision \
     /usr/local/bin/cloudflared-quick-tunnelctl \

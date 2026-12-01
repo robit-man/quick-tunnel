@@ -30,7 +30,9 @@ jobs:
             python3-qrcode \
             python3-websockets \
             python3-venv \
-            shellcheck
+            screen \
+            shellcheck \
+            tmux
 
       - name: Run unit tests
         run: |

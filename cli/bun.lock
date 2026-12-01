@@ -1,0 +1,49 @@
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "pointblank-wssh",
+      "dependencies": {
+        "@opentui/core": "0.9.10",
+      },
+    },
+  },
+  "packages": {
+    "@opentui/core": ["@opentui/core@0.9.10", "", { "dependencies": { "bun-ffi-structs": "0.3.1", "diff": "9.0.0", "string-width": "7.2.0" }, "optionalDependencies": { "@opentui/core-darwin-arm64": "0.9.10", "@opentui/core-darwin-x64": "0.9.10", "@opentui/core-linux-arm64": "0.9.10", "@opentui/core-linux-arm64-musl": "0.9.10", "@opentui/core-linux-x64": "0.9.10", "@opentui/core-linux-x64-musl": "0.9.10", "@opentui/core-win32-arm64": "0.9.10", "@opentui/core-win32-x64": "0.9.10" }, "peerDependencies": { "web-tree-sitter": "0.25.10" } }, "sha512-8UHXjVP/bJdr96JApV7q+dMnVJOwZCdJtvXcO4uCUt5SONS3sz7W9Rn84FI0t3anM4C//1fBqn6PqlwjMfsrBw=="],
+
+    "@opentui/core-darwin-arm64": ["@opentui/core-darwin-arm64@0.9.10", "", { "os": "darwin", "cpu": "arm64" }, "sha512-LEr8g+eco+qisQMHfOPhIUA3CPmdBy2ey//C5R8RiDV0qUIkXMjLkFdt66nHFUOgtNU9r55ExXN79NxYUj0u8Q=="],
+
+    "@opentui/core-darwin-x64": ["@opentui/core-darwin-x64@0.9.10", "", { "os": "darwin", "cpu": "x64" }, "sha512-Zy0ZXxEsWXoJcHeEThxudSoejUNKmxtVr3OOE3uehvbEZell28BAKeJP0Et9a77iH6c4Oc1LOw/WbaXSJia1hw=="],
+
+    "@opentui/core-linux-arm64": ["@opentui/core-linux-arm64@0.9.10", "", { "os": "linux", "cpu": "arm64" }, "sha512-SC7//Dlxp98+cqqb9dDf8MYX1eHb9b8onr+SYMx7Hlg3RNvbT2zGCBF5MaqcABNOGGa7cJGCgUj9Pu/7uHMcdA=="],
+
+    "@opentui/core-linux-arm64-musl": ["@opentui/core-linux-arm64-musl@0.9.10", "", { "os": "linux", "cpu": "arm64", "libc": "musl" }, "sha512-dpx8BKQPHR8lbQTHtLQULI5eamEATD5Qt9OGuBqmNJ2Xm77JTjxtgZBHiuBUR58CYZc77g7IqP+pUKUAPykHBA=="],
+
+    "@opentui/core-linux-x64": ["@opentui/core-linux-x64@0.9.10", "", { "os": "linux", "cpu": "x64" }, "sha512-524RN82FdkgnDb1CYNjPVHMtYTsAamK6fyVMwPZKV0Nc6IUQZ7eYJ8Qq/hP6TGhO67cJyemwyatccFSiRSLviQ=="],
+
+    "@opentui/core-linux-x64-musl": ["@opentui/core-linux-x64-musl@0.9.10", "", { "os": "linux", "cpu": "x64", "libc": "musl" }, "sha512-SlBOllwoD6300y/b/MqN111UfREeNn8Utn2nIg5Dre+9HkAOCPmGFV+xlQm+iB7KAvBYsfNMFGIu6GSkijL5Qw=="],
+
+    "@opentui/core-win32-arm64": ["@opentui/core-win32-arm64@0.9.10", "", { "os": "win32", "cpu": "arm64" }, "sha512-IXnzhkgiQF5cZuy6yoH9VUKcW5nPvn39fsJKQLugl/M/pRdXtOxutUuew/vAKXpIVN8BiIyeTzPEK0kB3PIo1A=="],
+
+    "@opentui/core-win32-x64": ["@opentui/core-win32-x64@0.9.10", "", { "os": "win32", "cpu": "x64" }, "sha512-uFyV6IFOvDhWrwcoZU0Cxsc/eLGa4fdjkp87E/T4Mz5aZfUKtJIi6CNfD5H8GV9L+0bzfsF89UegCqI7KUP6Zg=="],
+
+    "ansi-regex": ["ansi-regex@6.6.0", "", {}, "sha512-XZ5apbzreCbXSKwPjJstu8R0zOi247w3XYwWxtwBXgpZrCyc1Ka7p9/xY0A9/diMewmHbEKz+FIraWaEWjlN5g=="],
+
+    "bun-ffi-structs": ["bun-ffi-structs@0.3.1", "", { "peerDependencies": { "typescript": "^5" } }, "sha512-3gM7PpVWLyrwxWjcilSiGuhWanhZivvo6l0u573NziPH6f/gwk6McbaYgn7oJWov6pKGRTDbrg94W5DcJsKTtQ=="],
+
+    "diff": ["diff@9.0.0", "", {}, "sha512-svtcdpS8CgJyqAjEQIXdb3OjhFVVYjzGAPO8WGCmRbrml64SPw/jJD4GoE98aR7r25A0XcgrK3F02yw9R/vhQw=="],
+
+    "emoji-regex": ["emoji-regex@10.6.0", "", {}, "sha512-toUI84YS5YmxW219erniWD0CIVOo46xGKColeNQRgOzDorgBi1v4D71/OFzgD9GO2UGKIv1C3Sp8DAn0+j5w7A=="],
+
+    "get-east-asian-width": ["get-east-asian-width@1.7.0", "", {}, "sha512-XjH1AECxf0giL2V1aU8vKyRR2ppRUb5c0EvT7zuJTokQ74bNo52zOtghqdWIqrhUD79fo3x0WfKZdOqxF6LG1Q=="],
+
+    "string-width": ["string-width@7.2.0", "", { "dependencies": { "emoji-regex": "^10.3.0", "get-east-asian-width": "^1.0.0", "strip-ansi": "^7.1.0" } }, "sha512-tsaTIkKW9b4N+AEj+SVA+WhJzV7/zMhcSu78mLKWSk7cXMOSHsBKFWUs0fWwq8QyK3MgJBQRX6Gbi4kYbdvGkQ=="],
+
+    "strip-ansi": ["strip-ansi@7.2.0", "", { "dependencies": { "ansi-regex": "^6.2.2" } }, "sha512-yDPMNjp4WyfYBkHnjIRLfca1i6KMyGCtsVgoKe/z1+6vukgaENdgGBZt+ZmKPc4gavvEZ5OgHfHdrazhgNyG7w=="],
+
+    "typescript": ["typescript@5.9.3", "", { "bin": { "tsc": "bin/tsc", "tsserver": "bin/tsserver" } }, "sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw=="],
+
+    "web-tree-sitter": ["web-tree-sitter@0.25.10", "", { "peerDependencies": { "@types/emscripten": "^1.40.0" }, "optionalPeers": ["@types/emscripten"] }, "sha512-Y09sF44/13XvgVKgO2cNDw5rGk6s26MgoZPXLESvMXeefBf7i6/73eFurre0IsTW6E14Y0ArIzhUMmjoc7xyzA=="],
+  }
+}

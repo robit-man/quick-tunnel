@@ -285,7 +285,15 @@ and the pane returns to the same session with its screen restored. After a
 reload, the page lists the panes you had open, ready to sign in again. A new
 pane starts a session if you have none and otherwise opens an arrow-key
 picker of running sessions, which also offers a new session and a plain
-shell. Inside a session, Ctrl-] returns to the picker.
+shell. Ctrl-] returns from a qtty session to the picker.
+
+Starting with v2.9.5, the picker also finds tmux and GNU Screen sessions
+started directly on the host under the signed-in SSH account. A tmux or
+Screen attachment keeps the original client connected and uses the
+multiplexer's own detach key to return to the picker. Press R to refresh.
+Tmux discovery includes the default and named servers in the user's
+standard tmux socket directory. For ordinary graphical terminal windows,
+use the Desktop viewer to control the existing window.
 
 The same sessions work over normal SSH:
 
@@ -304,6 +312,21 @@ attach. Sessions end when their shell exits, or with `qtty kill` or a reboot.
 The fork button in a pane header opens a new session beside it, in the same
 working directory. The new pane uses the original pane's SSH login, so it
 needs no password while that login is still open. Otherwise, SSH asks again.
+
+### Connect from a Linux terminal
+
+Run `wssh USER` from a machine with the tray package installed. Paste the
+remote machine's Relay key or full Relay link at the hidden prompt, then
+enter that machine's SSH password. This uses the same encrypted Relay and
+SSH authentication as the browser.
+
+The Debian packages include an OpenTUI workspace. F2 opens a tab, F3 or F4
+splits the focused pane, F6 or F7 switches panes or tabs, F8 closes the pane,
+and F10 exits. F5 outlines the pane that will receive a file. Drop or paste
+the local file path into the prompt and press Enter. Each new pane can connect
+to a different Relay host. Use
+`wssh --raw USER` for a plain connection in your current terminal. Source
+installs include the plain client.
 
 Select text on a touch screen by pressing and holding, then dragging. Lift
 your finger for Copy, Paste and Select all. On a desktop, right-click opens

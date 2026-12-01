@@ -16,12 +16,14 @@ import sys
 import tarfile
 import tempfile
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 REPOSITORY = "robit-man/cloudflared-quick-tunnel-tray"
 COMMIT_URL = f"https://api.github.com/repos/{REPOSITORY}/commits/main"
+GIT_REFS_URL = f"https://github.com/{REPOSITORY}.git/info/refs?service=git-upload-pack"
 ARCHIVE_URL = f"https://codeload.github.com/{REPOSITORY}/tar.gz"
 RELEASE_URL = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"
 ASSET_URL = f"https://github.com/{REPOSITORY}/releases/download"
@@ -65,10 +67,37 @@ def download(url: str, maximum: int, accept: str) -> bytes:
 
 
 def latest_revision() -> str:
-    revision = download(COMMIT_URL, 128, "application/vnd.github.sha").decode("ascii").strip()
+    try:
+        revision = download(COMMIT_URL, 128, "application/vnd.github.sha").decode("ascii").strip()
+    except HTTPError as exc:
+        if exc.code not in (403, 429):
+            raise
+        # Git's read-only reference listing works independently of the REST API quota.
+        advertisement = download(GIT_REFS_URL, 512 * 1024, "application/x-git-upload-pack-advertisement")
+        revision = main_git_ref(advertisement)
     if not REVISION.fullmatch(revision):
         raise ValueError("GitHub returned an invalid commit ID")
     return revision
+
+
+def main_git_ref(advertisement: bytes) -> str:
+    offset = 0
+    while offset + 4 <= len(advertisement):
+        prefix = advertisement[offset:offset + 4]
+        if not re.fullmatch(rb"[0-9a-f]{4}", prefix):
+            break
+        length = int(prefix, 16)
+        if length == 0:
+            offset += 4
+            continue
+        if length < 4 or offset + length > len(advertisement):
+            break
+        record = advertisement[offset + 4:offset + length].split(b"\0", 1)[0].rstrip(b"\n")
+        match = re.fullmatch(rb"([0-9a-f]{40}) refs/heads/main", record)
+        if match:
+            return match[1].decode("ascii")
+        offset += length
+    raise ValueError("GitHub did not advertise a valid main branch revision.")
 
 
 def installed_revision() -> str | None:

@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import fcntl
 import os
 import pty
 import shutil
 import select
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import unittest
 from pathlib import Path
@@ -20,10 +23,12 @@ QTTY = ROOT / "src/cloudflared_quick_tunnel_qtty.py"
 class Terminal:
     """Runs qtty on its own PTY, the way SSH would."""
 
-    def __init__(self, env: dict, *args: str) -> None:
+    def __init__(self, env: dict, *args: str, command: tuple[str, ...] = ()) -> None:
+        command = command or (sys.executable, "-I", str(QTTY))
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
-            os.execve(sys.executable, [sys.executable, "-I", str(QTTY), *args], env)
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 28, 100, 0, 0))
+            os.execve(command[0], [*command, *args], env)
         self.output = bytearray()
 
     def send(self, data: bytes) -> None:
@@ -39,7 +44,7 @@ class Terminal:
                 try:
                     self.output += os.read(self.fd, 65536)
                 except OSError:
-                    break
+                    raise AssertionError(f"terminal exited before showing {needle!r}: {bytes(self.output[-600:])!r}") from None
         return bytes(self.output)
 
     def wait(self, timeout: float = 5) -> int:
@@ -67,14 +72,19 @@ class QttyTests(unittest.TestCase):
     def setUp(self) -> None:
         directory = tempfile.mkdtemp(prefix="qtty-test-")
         os.chmod(directory, 0o700)
+        screen_dir = Path(directory) / "screen"
+        screen_dir.mkdir(mode=0o700)
         self.env = {"QTTY_DIR": directory, "SHELL": "/bin/sh", "HOME": directory, "TERM": "xterm-256color",
-                    "PATH": "/usr/bin:/bin", "PS1": "$ "}
+                    "PATH": "/usr/bin:/bin", "PS1": "$ ", "TMUX_TMPDIR": directory, "SCREENDIR": str(screen_dir)}
         self.addCleanup(shutil.rmtree, directory, True)
         self.addCleanup(self.stop_holder)
 
     def qtty(self, *args: str) -> str:
         return subprocess.run([sys.executable, "-I", str(QTTY), *args], env=self.env,
                               capture_output=True, text=True, timeout=10).stdout
+
+    def multiplexer(self, *command: str) -> str:
+        return subprocess.run(command, env=self.env, capture_output=True, text=True, timeout=5).stdout
 
     def stop_holder(self) -> None:
         for line in self.qtty("ls").splitlines():
@@ -172,6 +182,62 @@ class QttyTests(unittest.TestCase):
                                 capture_output=True, text=True, timeout=10)
         os.chmod(self.env["QTTY_DIR"], 0o700)
         self.assertIn("private directory", result.stderr)
+
+    @unittest.skipUnless(shutil.which("tmux"), "tmux is needed for the host attach test")
+    def test_joins_local_tmux_client_without_restarting_shell(self) -> None:
+        tmux = (shutil.which("tmux"), "-f", os.devnull, "-L", "local-tests")
+        self.addCleanup(self.multiplexer, *tmux, "kill-server")
+        self.multiplexer(*tmux, "new-session", "-d", "-s", "Local tmux", "/bin/sh")
+        self.multiplexer(*tmux, "set-option", "-g", "prefix", "C-b")
+        self.multiplexer(*tmux, "bind-key", "d", "detach-client")
+        local = Terminal(self.env, "attach-session", "-t", "Local tmux", command=tmux)
+        local.expect(b"$ ")
+        local.send(b"saved=42; printf 'ORIGINAL-%s\n' \"$saved\"\n")
+        local.expect(b"ORIGINAL-42")
+        original = self.multiplexer(*tmux, "list-clients", "-F", "#{client_tty}").strip()
+        browser = Terminal(self.env, "login")
+        browser.expect(b"Local tmux  [tmux/local-tests]  (open elsewhere)")
+        browser.send(b"\r")
+        browser.expect(b"ORIGINAL-42")
+        browser.send(b"printf 'SHARED-%s\n' \"$saved\"\n")
+        local.expect(b"SHARED-42")
+        browser.output.clear()
+        attached = self.multiplexer(*tmux, "list-clients", "-F", "#{client_tty}").splitlines()
+        other = [client for client in attached if client != original]
+        self.assertEqual(len(other), 1)
+        self.multiplexer(*tmux, "detach-client", "-t", other[0])
+        browser.expect(b"choose a terminal session")
+        self.assertEqual(self.multiplexer(*tmux, "display-message", "-p", "-t", "Local tmux",
+                                          "#{session_attached}").strip(), "1")
+        browser.send(b"q")
+        self.assertEqual(browser.wait(), 0)
+        local.send(b"exit\n")
+        self.assertEqual(local.wait(), 0)
+
+    @unittest.skipUnless(shutil.which("screen"), "GNU Screen is needed for the host attach test")
+    def test_refresh_discovers_and_joins_running_local_screen(self) -> None:
+        screen = shutil.which("screen")
+        self.addCleanup(self.multiplexer, screen, "-S", "live-screen", "-X", "quit")
+        browser = Terminal(self.env)
+        browser.expect(b"No saved sessions yet")
+        local = Terminal(self.env, "-S", "live-screen", "/bin/sh", command=(screen,))
+        local.expect(b"$ ")
+        local.send(b"saved=84; printf 'ORIGINAL-%s\n' \"$saved\"\n")
+        local.expect(b"ORIGINAL-84")
+        browser.send(b"r")
+        browser.expect(b"live-screen  [screen]  (open elsewhere)")
+        browser.send(b"\r")
+        browser.expect(b"ORIGINAL-84")
+        browser.send(b"printf 'SHARED-%s\n' \"$saved\"\n")
+        local.expect(b"SHARED-84")
+        browser.output.clear()
+        browser.send(b"\x01d")
+        browser.expect(b"choose a terminal session")
+        self.assertIn("(Attached)", self.multiplexer(screen, "-ls"))
+        browser.send(b"q")
+        self.assertEqual(browser.wait(), 0)
+        local.send(b"exit\n")
+        self.assertEqual(local.wait(), 0)
 
 
 if __name__ == "__main__":

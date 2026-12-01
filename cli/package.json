@@ -1,0 +1,8 @@
+{
+  "name": "pointblank-wssh",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@opentui/core": "0.9.10"
+  }
+}

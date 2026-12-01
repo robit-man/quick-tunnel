@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 from test_core import ROOT, load_module
 
@@ -28,6 +29,20 @@ def make_archive(*files: tuple[tarfile.TarInfo, bytes]) -> bytes:
 
 
 class UpdateTests(unittest.TestCase):
+    def test_rate_limited_rest_falls_back_to_a_pinned_git_reference(self) -> None:
+        def record(value):
+            return f"{len(value) + 4:04x}".encode() + value
+        payload = (record(b"# service=git-upload-pack\n") + b"0000" +
+                   record(b"0" * 40 + b" HEAD\0capabilities\n") +
+                   record(REVISION.encode() + b" refs/heads/main\n") + b"0000")
+        for status in (403, 429):
+            exception = HTTPError(update.COMMIT_URL, status, "rate limited", {}, None)
+            with patch.object(update, "download", side_effect=[exception, payload]) as download:
+                self.assertEqual(update.latest_revision(), REVISION)
+                self.assertEqual(download.call_args.args[0], update.GIT_REFS_URL)
+        with self.assertRaises(ValueError):
+            update.main_git_ref(payload.replace(b"refs/heads/main", b"refs/heads/here"))
+
     def test_main_commit_must_be_a_full_sha(self) -> None:
         with patch.object(update, "download", return_value=REVISION.encode()) as download:
             self.assertEqual(update.latest_revision(), REVISION)

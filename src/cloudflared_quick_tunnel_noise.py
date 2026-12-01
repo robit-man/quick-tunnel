@@ -26,14 +26,43 @@ def derive(chaining_key: bytes, material: bytes, count: int) -> tuple[bytes, ...
     return tuple(output[pos:pos + 32] for pos in range(0, len(output), 32))
 
 
+def handshake_start(psk: bytes) -> tuple[bytes, bytes]:
+    initial = PROTOCOL.ljust(32, b"\0")
+    transcript = sha256(initial + PROLOGUE).digest()
+    chain, psk_hash, _ = derive(initial, psk, 3)
+    return chain, sha256(transcript + psk_hash).digest()
+
+
+def initiate(psk: bytes):
+    chain, transcript = handshake_start(psk)
+    ephemeral = X25519PrivateKey.generate()
+    public = ephemeral.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    transcript = sha256(transcript + public).digest()
+    chain, key = derive(chain, public, 2)
+    tag = AESGCM(key).encrypt(ZERO_NONCE, b"", transcript)
+    transcript = sha256(transcript + tag).digest()
+
+    def finish(reply: bytes) -> tuple[AESGCM, AESGCM]:
+        if not isinstance(reply, bytes) or len(reply) != HANDSHAKE_SIZE:
+            raise ValueError("Invalid Noise handshake reply")
+        peer, proof = reply[:32], reply[32:]
+        digest = sha256(transcript + peer).digest()
+        remote_chain, _ = derive(chain, peer, 2)
+        remote_chain, handshake_key = derive(
+            remote_chain, ephemeral.exchange(X25519PublicKey.from_public_bytes(peer)), 2,
+        )
+        AESGCM(handshake_key).decrypt(ZERO_NONCE, proof, digest)
+        outgoing, incoming = derive(remote_chain, b"", 2)
+        return AESGCM(incoming), AESGCM(outgoing)
+
+    return public + tag, finish
+
+
 def respond(psk: bytes, message: bytes) -> tuple[bytes, AESGCM, AESGCM]:
     # Noise rev. 34, sections 5 and 9. Both handshake payloads are empty.
     if not isinstance(message, bytes) or len(message) != HANDSHAKE_SIZE:
         raise ValueError("Invalid Noise handshake message")
-    initial = PROTOCOL.ljust(32, b"\0")
-    transcript = sha256(initial + PROLOGUE).digest()
-    chain, psk_hash, _ = derive(initial, psk, 3)
-    transcript = sha256(transcript + psk_hash).digest()
+    chain, transcript = handshake_start(psk)
 
     client_key, client_tag = message[:32], message[32:]
     transcript = sha256(transcript + client_key).digest()

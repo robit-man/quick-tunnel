@@ -5,6 +5,7 @@ version=$1
 arch=$2
 cloudflared=$3
 output=$4
+wssh_ui=${5:-}
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/DEBIAN" "$output"
@@ -30,6 +31,10 @@ install -Dm755 "$cloudflared" "$stage/usr/libexec/cloudflared-quick-tunnel-cloud
 install -Dm644 "$(dirname "$cloudflared")/cloudflared-LICENSE" "$stage/usr/share/doc/cloudflared-quick-tunnel-tray/cloudflared-LICENSE"
 install -Dm644 LICENSE "$stage/usr/share/doc/cloudflared-quick-tunnel-tray/copyright"
 install -Dm644 README.md "$stage/usr/share/doc/cloudflared-quick-tunnel-tray/README.md"
+if [[ -n "$wssh_ui" ]]; then
+    install -Dm755 "$wssh_ui/wssh-ui" "$stage/usr/libexec/wssh-ui"
+    install -Dm644 -t "$stage/usr/share/doc/cloudflared-quick-tunnel-tray/wssh" "$wssh_ui"/licenses/*
+fi
 cat > "$stage/DEBIAN/control" <<CONTROL
 Package: cloudflared-quick-tunnel-tray
 Version: $version

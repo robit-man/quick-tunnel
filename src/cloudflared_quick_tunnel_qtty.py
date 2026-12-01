@@ -12,14 +12,20 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import select
+import shutil
 import signal
 import socket
+import stat
 import struct
+import subprocess
 import sys
 import termios
+import textwrap
 import time
 import tty
+from dataclasses import dataclass
 from pathlib import Path
 
 # The installed command and its holder use the same /usr or /usr/local prefix.
@@ -203,35 +209,113 @@ def prompt_name(default: str) -> str | None:
             typed += key.decode()
 
 
-def pick(login: bool) -> tuple[str, str | None]:
-    """Arrow-key session picker. Returns (action, session name)."""
+@dataclass(frozen=True)
+class PickerItem:
+    action: str
+    label: str
+    name: str | None = None
+    command: tuple[str, ...] = ()
+
+
+def multiplexer_listing(*command: str, english: bool = False) -> list[str]:
+    try:
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace",
+                                env={**os.environ, "LC_ALL": "C"} if english else None,
+                                timeout=2, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    # GNU Screen uses nonzero exit codes to describe existing sockets.
+    return result.stdout.split("\n")
+
+
+def tmux_sockets() -> list[Path]:
+    directory = Path(os.environ.get("TMUX_TMPDIR") or "/tmp") / f"tmux-{os.getuid()}"
+    try:
+        info = directory.lstat()
+        if info.st_uid != os.getuid() or not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o022:
+            return []
+        entries = sorted(directory.iterdir())
+    except OSError:
+        return []
+    sockets = []
+    for path in entries:
+        try:
+            info = path.lstat()
+        except OSError:
+            continue
+        if info.st_uid == os.getuid() and stat.S_ISSOCK(info.st_mode):
+            sockets.append(path)
+    return sockets
+
+
+def host_sessions() -> list[PickerItem]:
+    items = []
+    tmux = shutil.which("tmux")
+    if tmux:
+        for path in tmux_sockets():
+            client = (tmux, "-f", os.devnull, "-S", str(path))
+            for line in multiplexer_listing(*client, "list-sessions", "-F",
+                                            "#{session_id}|#{session_attached}|#{session_name}"):
+                fields = line.split("|", 2)
+                if len(fields) != 3 or not re.fullmatch(r"\$[0-9]+", fields[0]) or not fields[1].isdigit():
+                    continue
+                target, attached, name = fields
+                server = "" if path.name == "default" else f"/{path.name}"
+                state = "  (open elsewhere)" if attached != "0" else ""
+                items.append(PickerItem("host", f"{name}  [tmux{server}]{state}",
+                                        command=(*client, "attach-session", "-E", "-t", target)))
+    screen = shutil.which("screen")
+    if screen:
+        for line in multiplexer_listing(screen, "-ls", english=True):
+            match = re.fullmatch(r"\s*([0-9]+\.[^\t\r\n]+)\t.*\((Attached|Detached|Multi)\)\s*", line)
+            if match:
+                target, state = match.groups()
+                detail = "" if state == "Detached" else "  (open elsewhere)"
+                items.append(PickerItem("host", f"{target}  [screen]{detail}", command=(screen, "-x", target)))
+    return items
+
+
+def picker_items(login: bool, native: list[PickerItem]) -> list[PickerItem]:
+    items = []
+    for session in sessions():
+        name = session["name"]
+        detail = f"{session['command'] or '?':<12} active {ago(session['active'])} ago"
+        if session["attached"]:
+            detail += "  (open elsewhere)"
+        items.append(PickerItem("attach", f"{name:<16} {detail}", name))
+    return [*items, *native, PickerItem("new", "+ New session"), PickerItem("shell", "$ Plain shell"),
+            PickerItem("quit", "Disconnect" if login else "Quit")]
+
+
+def pick(login: bool, native: list[PickerItem] | None = None, notice: str = "") -> PickerItem:
+    """Select a terminal session from an authenticated user's login."""
+    native = host_sessions() if native is None else native
+    items = picker_items(login, native)
     selected = 0
     saved = termios.tcgetattr(0)
     tty.setraw(0)
     try:
         while True:
-            listing = sessions()
-            items = [("attach", item["name"]) for item in listing] + [("new", None), ("shell", None)]
-            items.append(("quit", None))
             selected = min(selected, len(items) - 1)
+            width, height = terminal_size()
+            width = max(14, width or 80)
+            hints = ("↑/↓ Select · Enter Open · N New · R Refresh · X End qtty · Q Quit",
+                     "Detach: Ctrl-] qtty · Ctrl-B d tmux · Ctrl-A d Screen")
+            footer = [line for hint in hints for line in textwrap.wrap(hint, width=width - 4)]
+            visible = max(1, (height or 24) - len(footer) - (5 if notice else 4))
+            first = max(0, selected - visible + 1)
             lines = ["\x1b[H\x1b[2J\x1b[1mqtty\x1b[0m  choose a terminal session", ""]
-            if not listing:
+            if notice:
+                lines.append(notice)
+            if len(items) == 3:
                 lines.append("  \x1b[2mNo saved sessions yet.\x1b[0m")
-            for index, (action, name) in enumerate(items):
-                if action == "attach":
-                    item = listing[index]
-                    detail = f"{item['command'] or '?':<12} active {ago(item['active'])} ago"
-                    if item["attached"]:
-                        detail += "  (open elsewhere)"
-                    label = f"{name:<16} {detail}"
-                else:
-                    label = {"new": "+ New session", "shell": "$ Plain shell",
-                             "quit": "Disconnect" if login else "Quit"}[action]
-                label = label[:max(8, terminal_size()[0] - 6)]  # Never wrap in narrow panes.
+            for index, item in enumerate(items[first:first + visible], start=first):
+                label = "".join(character for character in item.label if character.isprintable())
+                label = label[:width - 6]
                 marker = "\x1b[7m" if index == selected else ""
                 lines.append(f"  {marker} {label} \x1b[0m")
-            lines += ["", "\x1b[2m  ↑/↓ select · Enter open · n new · x end session · q quit\x1b[0m",
-                      "\x1b[2m  Inside a session, Ctrl-] returns here.\x1b[0m"]
+            lines += ["", *(f"\x1b[2m  {line}\x1b[0m" for line in footer)]
             os.write(1, ("\r\n".join(lines) + "\r\n").encode())
             key = read_key()
             if key in (b"\x1b[A", b"\x1bOA", b"k"):
@@ -239,24 +323,30 @@ def pick(login: bool) -> tuple[str, str | None]:
             elif key in (b"\x1b[B", b"\x1bOB", b"j", b"\t"):
                 selected = (selected + 1) % len(items)
             elif key in (b"\r", b"\n"):
-                action, name = items[selected]
-                if action == "new":
+                item = items[selected]
+                if item.action == "new":
                     name = prompt_name(free_name())
                     if name is None:
                         continue
-                return action, name
+                    return PickerItem("new", item.label, name)
+                return item
             elif key == b"n":
                 name = prompt_name(free_name())
                 if name is not None:
-                    return "new", name
-            elif key == b"x" and items[selected][0] == "attach":
-                name = items[selected][1]
+                    return PickerItem("new", "+ New session", name)
+            elif key == b"r":
+                native = host_sessions()
+                items = picker_items(login, native)
+                notice = ""
+            elif key == b"x" and items[selected].action == "attach":
+                name = items[selected].name
                 os.write(1, f"\r\x1b[2KEnd session {name}? Its programs will be closed. [y/N] ".encode())
                 if read_key() in (b"y", b"Y"):
                     ask({"op": "kill", "name": name})
                     time.sleep(0.2)
+                    items = picker_items(login, native)
             elif key in (b"q", b"\x03", b"\x04", b"\x1b"):
-                return "quit", None
+                return items[-1]
     finally:
         termios.tcsetattr(0, termios.TCSADRAIN, saved)
         os.write(1, b"\x1b[H\x1b[2J")
@@ -269,24 +359,38 @@ def exec_shell() -> None:
 
 def run_picker(login: bool, first: str | None = None, fork: str | None = None) -> int:
     """Attach to FIRST if it exists, then keep offering the picker."""
-    parent = next((item for item in sessions() if item["name"] == fork), None) if fork else None
+    existing = sessions()
+    native = None
     if fork:
         # A fork is a new session in the directory the parent session is using.
+        parent = next((item for item in existing if item["name"] == fork), None)
         if attach(free_name(), create=True, cwd=(parent or {}).get("cwd")) == "exited" and not sessions():
             return 0
-    elif first and any(item["name"] == first for item in sessions()):
+    elif first and any(item["name"] == first for item in existing):
         attach(first)
-    elif login and not sessions():
-        if attach(free_name(), create=True) == "exited" and not sessions():
+    elif login and not existing:
+        native = host_sessions()
+        if not native and attach(free_name(), create=True) == "exited" and not sessions():
             return 0
+    notice = ""
     while True:
-        action, name = pick(login)
-        if action == "shell":
+        item = pick(login, native, notice)
+        native = None
+        notice = ""
+        if item.action == "shell":
             exec_shell()
-        if action == "quit":
+        if item.action == "quit":
             return 0
-        reason = attach(name, create=action == "new")
-        if reason == "exited" and login and not sessions():
+        if item.action == "host":
+            try:
+                failed = subprocess.run(item.command, check=False).returncode != 0
+            except OSError:
+                failed = True
+            if failed:
+                notice = "  Could not open the selected host session."
+            continue
+        reason = attach(item.name, create=item.action == "new")
+        if reason == "exited" and login and not sessions() and not host_sessions():
             return 0
 
 
