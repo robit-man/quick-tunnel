@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import json
@@ -10,6 +11,33 @@ import socket
 import ssl
 import struct
 import sys
+
+CLIPBOARD_CHUNK = 2048
+CLIPBOARD_LIMIT = 1024 * 1024
+GUAC_CLIPBOARD_LIMIT = 256 * 1024  # guacd's common clipboard buffer
+
+
+def clipboard_chunk(value):
+    if not isinstance(value, str) or len(value) > (CLIPBOARD_CHUNK + 2) // 3 * 4:
+        raise ValueError("Invalid clipboard data.")
+    try:
+        data = base64.b64decode(value, validate=True)
+    except ValueError:
+        raise ValueError("Invalid clipboard data.") from None
+    if len(data) > CLIPBOARD_CHUNK:
+        raise ValueError("Invalid clipboard data.")
+    return data
+
+
+def check_clipboard(data):
+    if len(data) > CLIPBOARD_LIMIT:
+        raise ValueError("Clipboard text exceeds 1 MiB.")
+    if b"\0" in data:
+        raise ValueError("Clipboard text contains a null character.")
+    try:
+        data.decode("utf-8")
+    except UnicodeError:
+        raise ValueError("Clipboard data is not UTF-8 text.") from None
 
 
 class ProviderError(Exception):
@@ -89,7 +117,7 @@ async def connect(settings: dict, join: str | None):
             "hostname":target, "port":port,
             "username":settings.get("username", ""), "password":settings.get("password", ""),
             "color-depth":24, "disable-audio":"true", "enable-drive":"false", "enable-printing":"false",
-            "disable-copy":"true", "disable-paste":"true",
+            "disable-copy":"false", "disable-paste":"false",
         }
         if backend == "rdp":
             arguments.update({"security":settings.get("security","nla"), "ignore-cert":"true" if pin else "false",
@@ -131,6 +159,34 @@ def permitted(parts: object, active: bool) -> bool:
     return False
 
 
+def clipboard_instruction(parts, pending):
+    """Validate one plain-text Guacamole clipboard stream before forwarding it."""
+    if (not isinstance(parts, list) or not 2 <= len(parts) <= 3 or
+            not isinstance(parts[1], str) or not parts[1].isascii() or
+            not parts[1].isdigit() or len(parts[1]) > 8):
+        raise ValueError("Invalid clipboard stream.")
+    opcode, index, *fields = parts
+    if opcode == "clipboard" and fields == ["text/plain"] and pending is None:
+        return (index, bytearray()), ()
+    if pending is None or index != pending[0]:
+        raise ValueError("Invalid clipboard stream.")
+    data = pending[1]
+    if opcode == "blob" and len(fields) == 1:
+        chunk = clipboard_chunk(fields[0])
+        if not chunk or len(data) + len(chunk) > GUAC_CLIPBOARD_LIMIT:
+            raise ValueError("Invalid clipboard size.")
+        data.extend(chunk)
+        return pending, ()
+    if opcode == "end" and not fields:
+        check_clipboard(data)
+        instructions = [instruction("clipboard", index, "text/plain")]
+        instructions.extend(instruction("blob", index, base64.b64encode(data[n:n + CLIPBOARD_CHUNK]).decode())
+                            for n in range(0, len(data), CLIPBOARD_CHUNK))
+        instructions.append(instruction("end", index))
+        return None, instructions
+    raise ValueError("Invalid clipboard stream.")
+
+
 async def serve(settings, read_setting, send, packet, join=None) -> None:
     reader, writer, connection = await connect(settings, join)
     pipe_reader = asyncio.StreamReader(limit=4096)
@@ -152,12 +208,14 @@ async def serve(settings, read_setting, send, packet, join=None) -> None:
 
     async def browser_input():
         nonlocal active, last_mouse
+        pending = None
         while line := await pipe_reader.readline():
             request = json.loads(line)
             if request.get("type") == "desktop-control":
                 if active:
                     release()
                 active = request.get("enabled") is True
+                pending = None
             elif request.get("type") == "desktop-release":
                 if active:
                     release()
@@ -172,6 +230,12 @@ async def serve(settings, read_setting, send, packet, join=None) -> None:
                     elif parts[0] == "mouse":
                         last_mouse = tuple(parts[1:4])
                     writer.write(instruction(*parts))
+                elif active and isinstance(parts, list) and parts and parts[0] in ("clipboard", "blob", "end"):
+                    try:
+                        pending, commands = clipboard_instruction(parts, pending)
+                        writer.writelines(commands)
+                    except ValueError:
+                        pending = None
             await writer.drain()
 
     async def observe_consent():
@@ -188,7 +252,8 @@ async def serve(settings, read_setting, send, packet, join=None) -> None:
 
     tasks = []
     try:
-        send({"type":"desktop-ready", "backend":settings["backend"], "control":True, "provider_id":connection,
+        send({"type":"desktop-ready", "backend":settings["backend"], "control":True, "clipboard":True,
+              "provider_id":connection,
               "sources":[{"id":"desktop", "title":settings.get("remote_app") or "Full desktop"}]})
         tasks = [asyncio.create_task(job()) for job in (host_output, browser_input, observe_consent, heartbeat)]
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)

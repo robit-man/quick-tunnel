@@ -91,7 +91,11 @@ def discover():
     if properties["Type"] == "wayland":
         if not has_bus:
             raise DesktopSessionError("The Wayland session bus is unavailable.")
-        return {"backend": "wayland", "session": session, "runtime": str(runtime)}
+        sockets = [path.name for path in runtime.glob("wayland-*") if owned_path(path, stat.S_ISSOCK)]
+        settings = {"backend": "wayland", "session": session, "runtime": str(runtime)}
+        if len(sockets) == 1:
+            settings["wayland_display"] = sockets[0]
+        return settings
 
     environment = {"XDG_RUNTIME_DIR": str(runtime), "DBUS_SESSION_BUS_ADDRESS": f"unix:path={bus}"}
     raw = output("/usr/bin/systemctl", "--user", "show-environment", environment=environment) if has_bus else ""

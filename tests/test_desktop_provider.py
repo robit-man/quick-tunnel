@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from cloudflared_quick_tunnel_guac import permitted
+from cloudflared_quick_tunnel_guac import clipboard_instruction, instruction, permitted
 from cloudflared_quick_tunnel_desktop_session import DesktopSessionError, check_session
 from cloudflared_quick_tunnel_wayland import WaylandError, WaylandScreen
 from cloudflared_quick_tunnel_screen import ScreenError, disabled_file, read_setting, resolve_setting, save_setting, setting_file
@@ -46,6 +46,26 @@ class DesktopProviderTests(unittest.TestCase):
         self.assertTrue(permitted(["mouse", "50", "25", "1"], True))
         self.assertFalse(permitted(["select", "rdp"], True))
         self.assertFalse(permitted(["mouse", "50", "25", "128"], True))
+
+    def test_guacamole_clipboard_forwards_only_complete_plain_text(self):
+        start = ["clipboard", "0", "text/plain"]
+        blob = ["blob", "0", "w6kK"]
+        end = ["end", "0"]
+        self.assertFalse(permitted(start, False))
+        self.assertFalse(permitted(blob, False))
+        pending, forwarded = clipboard_instruction(start, None)
+        self.assertFalse(forwarded)
+        with self.assertRaises(ValueError):
+            clipboard_instruction(["end", "1"], pending)
+        with self.assertRaises(ValueError):
+            clipboard_instruction(["blob", "0", "!!!"], pending)
+        with self.assertRaises(ValueError):
+            clipboard_instruction(["clipboard", "0", "text/html"], None)
+        pending, forwarded = clipboard_instruction(blob, pending)
+        self.assertFalse(forwarded)
+        pending, forwarded = clipboard_instruction(end, pending)
+        self.assertIsNone(pending)
+        self.assertEqual(forwarded, [instruction(*item) for item in (start, blob, end)])
 
     def test_gui_and_ssh_with_different_xdg_paths_share_one_private_enrollment(self):
         with tempfile.TemporaryDirectory() as home:

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import getpass
 import ipaddress
 import io
@@ -12,6 +13,7 @@ import json
 import os
 import re
 import select
+import shutil
 import struct
 import subprocess
 import sys
@@ -23,7 +25,10 @@ from pathlib import Path
 module_dir = Path(__file__).resolve().parent
 sys.path.insert(0, str(module_dir))
 sys.path.append(str(module_dir.parent / "libexec"))
-from cloudflared_quick_tunnel_guac import ProviderError, rdp_cert_fingerprint, serve as guac_serve  # noqa: E402
+from cloudflared_quick_tunnel_guac import (  # noqa: E402
+    CLIPBOARD_CHUNK, CLIPBOARD_LIMIT, ProviderError, check_clipboard, clipboard_chunk,
+    rdp_cert_fingerprint, serve as guac_serve,
+)
 from cloudflared_quick_tunnel_desktop_session import DesktopSessionError, check_session, discover  # noqa: E402
 from cloudflared_quick_tunnel_wayland import WaylandError, WaylandScreen  # noqa: E402
 
@@ -400,6 +405,88 @@ class Screen:
             self.display.close()
 
 
+class DesktopClipboard:
+    def __init__(self, settings, wayland):
+        self.pending = None
+        self.environment = os.environ.copy()
+        self.read = self.write = None
+        if wayland:
+            display = settings.get("wayland_display")
+            if display and shutil.which("wl-copy") and shutil.which("wl-paste"):
+                self.environment.update(XDG_RUNTIME_DIR=settings["runtime"], WAYLAND_DISPLAY=display)
+                self.read = ["wl-paste", "--no-newline", "--type", "text"]
+                self.write = ["wl-copy", "--type", "text/plain;charset=utf-8"]
+        elif shutil.which("xclip"):
+            self.environment.update(DISPLAY=settings["display"], XAUTHORITY=settings["authority"])
+            self.read = ["xclip", "-selection", "clipboard", "-out", "-target", "UTF8_STRING"]
+            self.write = ["xclip", "-selection", "clipboard", "-in", "-target", "UTF8_STRING"]
+
+    def read_text(self, check):
+        deadline = time.monotonic() + 3
+        with subprocess.Popen(self.read, env=self.environment, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+            try:
+                data = bytearray()
+                while len(data) <= CLIPBOARD_LIMIT:
+                    check()
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise ValueError("Desktop clipboard did not respond.")
+                    if not select.select([process.stdout], [], [], min(.25, remaining))[0]:
+                        continue
+                    chunk = os.read(process.stdout.fileno(), CLIPBOARD_LIMIT + 1 - len(data))
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                check_clipboard(data)
+                if process.wait(timeout=max(.01, deadline - time.monotonic())) != 0:
+                    raise ValueError("The desktop clipboard has no readable text.")
+                return data
+            finally:
+                if process.poll() is None:
+                    process.kill()
+
+    def receive(self, message, check):
+        identifier = message.get("id")
+        if not self.read or type(identifier) is not int or not 0 < identifier <= 0xFFFFFFFF:
+            return
+        result = {"type": "desktop-clipboard-result", "id": identifier, "ok": False}
+        try:
+            check()
+            if message["type"] == "desktop-clipboard-get":
+                data = self.read_text(check)
+                check()
+                for offset in range(0, max(1, len(data)), CLIPBOARD_CHUNK):
+                    send({"type": "desktop-clipboard-data", "id": identifier,
+                          "data": base64.b64encode(data[offset:offset + CLIPBOARD_CHUNK]).decode(),
+                          "more": offset + CLIPBOARD_CHUNK < len(data)})
+                return
+            more = message.get("more")
+            chunk = clipboard_chunk(message.get("data"))
+            if type(more) is not bool or (more and not chunk):
+                raise ValueError("Invalid clipboard data.")
+            if self.pending is None or self.pending[0] != identifier:
+                self.pending = (identifier, bytearray())
+            data = self.pending[1]
+            data.extend(chunk)
+            if len(data) > CLIPBOARD_LIMIT:
+                raise ValueError("Clipboard text exceeds 1 MiB.")
+            if more:
+                return
+            self.pending = None
+            check_clipboard(data)
+            subprocess.run(self.write, input=data, env=self.environment, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=3, check=True)
+            result["ok"] = True
+        except ValueError as error:
+            self.pending = None
+            result["message"] = str(error)
+        except (OSError, subprocess.SubprocessError):
+            self.pending = None
+            result["message"] = "The desktop clipboard is unavailable."
+        send(result)
+
+
 def screen_messages(check):
     pending = bytearray()
     while True:
@@ -425,6 +512,7 @@ def screen_messages(check):
 def run_screen(screen, settings):
     automatic = "session" in settings
     wayland = isinstance(screen, WaylandScreen)
+    clipboard = DesktopClipboard(settings, wayland)
     next_check = 0
 
     def check():
@@ -445,7 +533,8 @@ def run_screen(screen, settings):
 
     check()
     send({"type": "desktop-ready", "backend": settings.get("backend", "x11"),
-          "sources": screen.extensions(), "cursor": screen.cursor_available, "control": screen.can_control})
+          "sources": screen.extensions(), "cursor": screen.cursor_available, "control": screen.can_control,
+          "clipboard": clipboard.read is not None})
     for message in screen_messages(check):
         kind = message["type"]
         if kind == "desktop-list":
@@ -475,10 +564,13 @@ def run_screen(screen, settings):
                 send({"type": "desktop-unchanged"})
         elif kind == "desktop-control":
             screen.set_control(message.get("enabled") is True)
+            clipboard.pending = None
         elif kind == "desktop-release":
             screen.release()
         elif screen.control:
-            if kind == "desktop-pointer":
+            if kind in ("desktop-clipboard-get", "desktop-clipboard-set"):
+                clipboard.receive(message, check)
+            elif kind == "desktop-pointer":
                 screen.mouse(message)
             elif kind == "desktop-key":
                 screen.key(message)

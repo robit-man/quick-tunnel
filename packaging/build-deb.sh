@@ -37,7 +37,7 @@ Section: net
 Priority: optional
 Architecture: $arch
 Maintainer: robit-man <robit-man@users.noreply.github.com>
-Depends: init-system-helpers, systemd, util-linux, python3 (>= 3.10), python3-gi, python3-cryptography, python3-websockets, python3-qrcode, python3-pil, gir1.2-gtk-3.0, gir1.2-ayatanaappindicator3-0.1, gir1.2-notify-0.7, openssh-client, python3-xlib, xdotool, gir1.2-gstreamer-1.0, gstreamer1.0-plugins-base, gstreamer1.0-pipewire, libxkbcommon0
+Depends: init-system-helpers, systemd, util-linux, python3 (>= 3.10), python3-gi, python3-cryptography, python3-websockets, python3-qrcode, python3-pil, gir1.2-gtk-3.0, gir1.2-ayatanaappindicator3-0.1, gir1.2-notify-0.7, openssh-client, python3-xlib, xdotool, xclip, gir1.2-gstreamer-1.0, gstreamer1.0-plugins-base, gstreamer1.0-pipewire, libxkbcommon0
 Recommends: wl-clipboard
 Suggests: openssh-server
 Description: Cloudflare Quick Tunnel tray and encrypted browser terminal gateway
