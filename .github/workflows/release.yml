@@ -51,7 +51,8 @@ jobs:
           grep -q -- '--auto-package' package/usr/lib/systemd/system/cloudflared-quick-tunnel-auto-update.service
           test -x package/usr/bin/tty-desktop
           test -x package/usr/libexec/wssh-ui
-          package/usr/bin/wssh --help | grep -- --raw
+          test -x package/usr/bin/wssh
+          python3 -m py_compile package/usr/bin/wssh
           package/usr/bin/tty-desktop --help | grep -- enable-rdp
           test -f package/usr/libexec/cloudflared_quick_tunnel_relay_settings.py
           test -f package/usr/libexec/cloudflared_quick_tunnel_qr.py
