@@ -29,7 +29,10 @@ class FixtureWire:
         await self.outbound.put(json.loads(data) if isinstance(data, str) else data)
 
     async def request(self, kind, path, **extra):
-        await self.inbound.put(json.dumps({"type": kind, "ref": ref(os.fsencode(path)), **extra}))
+        await self.send_request(kind, ref=ref(os.fsencode(path)), **extra)
+
+    async def send_request(self, action, **extra):
+        await self.inbound.put(json.dumps({"type": action, **extra}))
 
     async def reply(self):
         return await asyncio.wait_for(self.outbound.get(), 4)
@@ -49,7 +52,7 @@ class FileTests(unittest.IsolatedAsyncioTestCase):
         )
         self.wire = FixtureWire()
         self.work = asyncio.create_task(serve_files(self.wire, self.process, os.fsencode(self.folder)))
-        self.assertEqual(await self.wire.reply(), {"type": "files-ready", "cwd": ref(os.fsencode(self.folder))})
+        self.assertEqual(await self.wire.reply(), {"type": "files-ready", "cwd": ref(os.fsencode(self.folder)), "folders":True})
 
     async def asyncTearDown(self):
         self.work.cancel()
@@ -101,3 +104,49 @@ class FileTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await self.work
         self.assertEqual(sorted(path.name for path in self.folder.iterdir()), ["sample.txt"])
+
+    async def test_folder_upload_publishes_nested_files_and_empty_directories(self):
+        await self.wire.request("upload-tree", self.folder, name="Project")
+        self.assertEqual(await self.wire.reply(), {"type":"tree-ready"})
+        for path in (["nested"], ["nested", "empty"]):
+            await self.wire.send_request("tree-entry", kind="folder", path=path)
+            self.assertEqual(await self.wire.reply(), {"type":"tree-entry-done"})
+        await self.wire.send_request("tree-entry", kind="file", path=["nested", "ñ.txt"], size=7)
+        self.assertEqual(await self.wire.reply(), {"type":"upload-ready"})
+        await self.wire.inbound.put(b"payload")
+        self.assertEqual(await self.wire.reply(), {"type":"tree-entry-done"})
+        project = self.folder / "Project"
+        self.assertFalse(project.exists())
+        await self.wire.send_request("tree-finish")
+        self.assertEqual(await self.wire.reply(), {"type":"done"})
+        self.assertEqual((project / "nested/ñ.txt").read_bytes(), b"payload")
+        self.assertEqual(list((project / "nested/empty").iterdir()), [])
+
+    async def test_folder_upload_keeps_existing_folders_and_cleans_failed_staging(self):
+        (self.folder / "existing").mkdir()
+        await self.wire.request("upload-tree", self.folder, name="existing")
+        self.assertEqual(await self.wire.reply(), {"type":"tree-ready"})
+        await self.wire.send_request("tree-entry", kind="folder", path=["child"])
+        self.assertEqual(await self.wire.reply(), {"type":"tree-entry-done"})
+        await self.wire.send_request("tree-finish")
+        self.assertEqual((await self.wire.reply())["type"], "file-error")
+        self.assertEqual(list((self.folder / "existing").iterdir()), [])
+        self.assertEqual([path.name for path in self.folder.iterdir()], ["existing"])
+
+    async def test_folder_upload_rejects_traversal_and_cleans_on_cancellation(self):
+        await self.wire.request("upload-tree", self.folder, name="bad")
+        self.assertEqual(await self.wire.reply(), {"type":"tree-ready"})
+        await self.wire.send_request("tree-entry", kind="folder", path=["..", "outside"])
+        self.assertEqual((await self.wire.reply())["type"], "file-error")
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+        await self.wire.request("upload-tree", self.folder, name="cancelled")
+        self.assertEqual(await self.wire.reply(), {"type":"tree-ready"})
+        await self.wire.send_request("tree-entry", kind="folder", path=["nested"])
+        self.assertEqual(await self.wire.reply(), {"type":"tree-entry-done"})
+        await self.wire.send_request("tree-entry", kind="file", path=["nested", "partial"], size=12)
+        self.assertEqual(await self.wire.reply(), {"type":"upload-ready"})
+        self.work.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await self.work
+        self.assertEqual(list(self.folder.iterdir()), [])

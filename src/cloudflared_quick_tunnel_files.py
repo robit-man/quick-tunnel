@@ -139,6 +139,9 @@ class Sftp:
     async def attrs(self, path: bytes) -> dict:
         return (await self.request(17, string(path), ATTRS)).attrs()
 
+    async def mkdir(self, path: bytes) -> None:
+        await self.request(14, string(path) + struct.pack(">II", 4, 0o700))
+
     async def entries(self, path: bytes):
         handle = (await self.request(11, string(path), HANDLE)).string()
         try:
@@ -254,6 +257,58 @@ async def file_chunks(file):
         yield data
 
 
+def upload_name(value) -> bytes:
+    if not isinstance(value, str) or not value or value in (".", "..") or "/" in value or "\x00" in value:
+        raise FileError("Invalid upload name.")
+    try:
+        return value.encode()
+    except UnicodeError:
+        raise FileError("Invalid upload name.") from None
+
+
+def upload_size(value) -> int:
+    if type(value) is not int or not 0 <= value < 2 ** 53:
+        raise FileError("Invalid upload size.")
+    return value
+
+
+async def upload_tree(wire, sftp: Sftp, parent: bytes, name: bytes) -> None:
+    parent = await sftp.realpath(parent)
+    staging = posixpath.join(parent, b".tty-upload-" + secrets.token_hex(16).encode())
+    await sftp.mkdir(staging)
+    created = [(15, staging)]
+    folders = {(): staging}
+    try:
+        await message(wire, "tree-ready")
+        while True:
+            entry = control_message(await wire.recv())
+            if entry.get("type") == "tree-finish":
+                await sftp.request(18, string(staging) + string(posixpath.join(parent, name)))
+                created.clear()
+                return
+            parts = entry.get("path")
+            if entry.get("type") != "tree-entry" or not isinstance(parts, list) or not parts:
+                raise FileError("Invalid folder upload entry.")
+            parts = tuple(upload_name(part) for part in parts)
+            if parts[:-1] not in folders:
+                raise FileError("Create the parent directory before uploading its contents.")
+            path = posixpath.join(folders[parts[:-1]], parts[-1])
+            if entry.get("kind") == "folder":
+                await sftp.mkdir(path)
+                created.append((15, path))
+                folders[parts] = path
+            elif entry.get("kind") == "file":
+                await sftp.upload(path, upload_size(entry.get("size")), wire)
+                created.append((13, path))
+            else:
+                raise FileError("Invalid folder upload entry type.")
+            await message(wire, "tree-entry-done")
+    finally:
+        for operation, path in reversed(created):
+            with contextlib.suppress(FileError, OSError, asyncio.IncompleteReadError):
+                await sftp.request(operation, string(path))
+
+
 async def serve_files(wire, process, cwd: bytes | None) -> None:
     sftp = Sftp(process)
     packet, version = await asyncio.wait_for(sftp.exchange(struct.pack(">BI", 1, 3)), 8)
@@ -267,7 +322,7 @@ async def serve_files(wire, process, cwd: bytes | None) -> None:
                 cwd = None
         except FileError:
             cwd = None
-    await message(wire, "files-ready", cwd=ref(cwd or home))
+    await message(wire, "files-ready", cwd=ref(cwd or home), folders=True)
     while True:
         request = control_message(await wire.recv())
         try:
@@ -299,11 +354,10 @@ async def serve_files(wire, process, cwd: bytes | None) -> None:
                 else:
                     raise FileError("Choose a regular file to preview or download.")
             elif kind == "upload":
-                name, size = request.get("name"), request.get("size")
-                if (not isinstance(name, str) or not name or name in (".", "..") or "/" in name or "\x00" in name
-                        or type(size) is not int or not 0 <= size < 2 ** 53):
-                    raise FileError("Invalid upload filename or size.")
-                await sftp.upload(posixpath.join(path, name.encode()), size, wire)
+                name = upload_name(request.get("name"))
+                await sftp.upload(posixpath.join(path, name), upload_size(request.get("size")), wire)
+            elif kind == "upload-tree":
+                await upload_tree(wire, sftp, path, upload_name(request.get("name")))
             else:
                 raise FileError("Unknown file action.")
             await message(wire, "done")
