@@ -5,6 +5,28 @@ broker=cloudflared-quick-tunnel.service
 tray=cloudflared-quick-tunnel-indicator.service
 timer=cloudflared-quick-tunnel-auto-update.timer
 
+restart_running_trays() {
+    # deb-systemd-invoke --user in Ubuntu 24.04 falls back to the system
+    # manager for try-restart. Apply the same policy before addressing users.
+    policy=${DPKG_ROOT:-}/usr/sbin/policy-rc.d
+    if [ -x "$policy" ]; then
+        status=0
+        "$policy" "$tray" try-restart || status=$?
+        case "$status" in 0|104) ;; *) return 0 ;; esac
+    fi
+
+    systemctl list-units --no-legend --plain --state=running 'user@*.service' |
+        while read -r unit _; do
+            uid=${unit#user@}
+            uid=${uid%.service}
+            case "$uid" in ''|*[!0-9]*) continue ;; esac
+            # A session can end between listing the managers and contacting it.
+            if systemctl --user --machine "$uid@" --quiet is-active "$tray" 2>/dev/null; then
+                systemctl --user --machine "$uid@" try-restart "$tray" || :
+            fi
+        done
+}
+
 if [ "${1:-}" = configure ]; then
     if deb-systemd-helper was-enabled "$broker"; then
         deb-systemd-helper enable "$broker" >/dev/null
@@ -24,6 +46,8 @@ if [ "${1:-}" = configure ]; then
             deb-systemd-invoke start "$broker"
         fi
         deb-systemd-invoke --user daemon-reload
-        deb-systemd-invoke --user try-restart "$tray"
+        if [ -n "${2:-}" ]; then
+            restart_running_trays
+        fi
     fi
 fi
