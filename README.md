@@ -315,10 +315,10 @@ needs no password while that login is still open. Otherwise, SSH asks again.
 
 ### Connect from a Linux terminal
 
-Run `wssh USER` from a machine with the tray package installed. Paste the
-remote machine's Relay key or full Relay link at the hidden prompt, then
-enter that machine's SSH password. This uses the same encrypted Relay and
-SSH authentication as the browser.
+Run `wssh RELAY_KEY` or pass the full TTY Relay link. Enter the remote SSH
+username and then its password. Run `wssh USER` to enter the key at a
+hidden prompt, or use `wssh -l USER RELAY_KEY` to supply both. This uses
+the same encrypted Relay and SSH authentication as the browser.
 
 The Debian packages include an OpenTUI workspace. F2 opens a tab, F3 or F4
 splits the focused pane, F6 or F7 switches panes or tabs, F8 closes the pane,

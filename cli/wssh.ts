@@ -4,9 +4,9 @@ import {tmpdir} from "node:os"
 import {join} from "node:path"
 import {BoxRenderable, EmbeddedTerminalRenderable, InputRenderable, TextRenderable, createCliRenderer} from "@opentui/core"
 
-const [client, destination] = process.argv.slice(2)
-if (!client || !destination) {
-  console.error("Usage: wssh-ui CLIENT USER")
+const [client, destination = "", preferredUser = ""] = process.argv.slice(2)
+if (!client) {
+  console.error("Usage: wssh-ui CLIENT [DESTINATION] [USER]")
   process.exit(2)
 }
 
@@ -45,7 +45,7 @@ let closing = false
 let paneNumber = 0
 let uploadTarget: Pane | undefined
 let uploading = false
-const user = destination.split("@", 1)[0]
+const user = preferredUser || "SSH"
 
 function createPane(target: string): Pane {
   const box = new BoxRenderable(renderer, {...flexible, flexDirection:"column"})
@@ -56,7 +56,8 @@ function createPane(target: string): Pane {
   box.add(title)
   box.add(terminal)
   const socket = join(socketDirectory, String(++paneNumber))
-  const process = Bun.spawn([client, "--raw", "--upload-socket", socket, target], {
+  const process = Bun.spawn([client, "--raw", "--upload-socket", socket,
+    ...(preferredUser ? ["-l", preferredUser] : []), ...(target ? [target] : [])], {
     env:{...Bun.env, TERM:"xterm-256color", COLORTERM:"truecolor"},
     terminal:{cols:80, rows:24, data:(_, bytes) => terminal.write(bytes)},
   })
@@ -90,7 +91,7 @@ function focusPane(pane: Pane) {
     ? "  [" + (index + 1) + " " + user + "]  " : "  " + (index + 1) + " " + user + "  ").join("")
 }
 
-function addTab(target = user) {
+function addTab(target = "") {
   const box = new BoxRenderable(renderer, {...flexible, flexDirection:"column"})
   const pane = createPane(target)
   pane.terminal.on("focused", () => {
@@ -106,7 +107,7 @@ function split(direction: "row" | "column") {
   const current = tab.active
   const parent = current.box.parent!
   const index = parent.getChildren().indexOf(current.box)
-  const pane = createPane(user)
+  const pane = createPane("")
   pane.terminal.on("focused", () => {
     if (tab?.panes.includes(pane) && tab.active !== pane) focusPane(pane)
   })

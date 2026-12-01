@@ -57,6 +57,19 @@ def decode_endpoint(value: str) -> tuple[bytes, str | None]:
     raise ValueError("Enter a 64-character Relay key or a TTY Relay link.")
 
 
+def destination_parts(value: str, login_user: str | None) -> tuple[str | None, str]:
+    value = value.strip()
+    if not value or ADDRESS.fullmatch(value.lower()) or value.startswith(("https://", "#tty=")):
+        return login_user, value
+    user, _, endpoint = value.partition("@")
+    return login_user or user, endpoint
+
+
+def ask_username() -> str:
+    default = getpass.getuser()
+    return input(f"SSH username [{default}]: ").strip() or default
+
+
 def resolve(token: str) -> str:
     lookup = hashlib.sha256(("tty-relay-lookup-v1:" + token).encode("ascii")).hexdigest()
     connection = http.client.HTTPSConnection(SITE, timeout=10)
@@ -302,13 +315,14 @@ async def login(user: str, psk: bytes, address: str | None, expected: str | None
 
 def main() -> int:
     parser = argparse.ArgumentParser(prog="wssh", description=__doc__)
-    parser.add_argument("destination", nargs="?", help="SSH username, or user@Relay-key")
+    parser.add_argument("destination", nargs="?", help="Relay key or link, SSH username, or user@Relay-key")
+    parser.add_argument("-l", "--login", metavar="USER", help="SSH username")
     parser.add_argument("--host-key", help="expected OpenSSH SHA256 fingerprint")
     parser.add_argument("--raw", action="store_true", help="use the current terminal without tabs or splits")
     parser.add_argument("--upload-socket", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
-    user, _, endpoint = (args.destination or getpass.getuser()).partition("@")
-    if not USER.fullmatch(user):
+    user, endpoint = destination_parts(args.destination or "", args.login)
+    if user is not None and not USER.fullmatch(user):
         parser.error("enter a valid SSH username")
     if args.host_key and not FINGERPRINT.fullmatch(args.host_key):
         parser.error("--host-key requires an OpenSSH SHA256 fingerprint")
@@ -317,7 +331,10 @@ def main() -> int:
             raise ValueError("Open wssh from an interactive terminal.")
         workspace = _program.parent.parent / "libexec/wssh-ui"
         if not args.raw and not args.host_key and os.access(workspace, os.X_OK):
-            os.execv(workspace, [str(workspace), str(_program), args.destination or user])
+            os.execv(workspace, [str(workspace), str(_program), args.destination or "", user or ""])
+        user = user or ask_username()
+        if not USER.fullmatch(user):
+            raise ValueError("Enter a valid SSH username.")
         psk, address = decode_endpoint(endpoint or getpass.getpass("TTY Relay key or link: "))
         asyncio.run(login(user, psk, address, args.host_key, args.upload_socket))
     except KeyboardInterrupt:
