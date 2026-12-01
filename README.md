@@ -216,6 +216,10 @@ docker run -d --restart unless-stopped --name tty-guacd --network host --cap-dro
 
 Sign in to SSH in TTY and choose the monitor icon in the pane header. On X11, choose **Full desktop**, a display, or an application window. **Control** enables mouse, touch, and keyboard input. Pinch to zoom. **Direct** sends touch at the finger. **Relative** drags the existing cursor and taps at its current position. The on-screen **Keyboard** button opens mobile text entry. Run `tty-desktop disable` on the host to end access.
 
+TTY remembers the last selected source when you reopen Desktop. Saved workspace panes remember their own selections. If a display or window is unavailable, the desktop opens with the provider’s default source.
+
+Use the speaker button to hear remote audio and the microphone button to share your browser microphone. On Linux, select **TTY Microphone** as the input in the remote app. Desktop playback captures the host’s default audio output, including sound from other windows. Linux requires a local PulseAudio or PipeWire Pulse server and the PulseAudio client tools. RDP audio requires a server that supports audio redirection. VNC desktop connections have no audio controls.
+
 Relay sessions start with encrypted desktop traffic over TTY Relay. The host tries to start a temporary Cloudflare Quick Tunnel for the desktop channel. The signed-in SSH connection delivers a one-use Noise key to the browser. The ephemeral endpoint serves only the desktop channel, and TTY returns to Relay if the tunnel fails. Closing the desktop viewer ends its separate connection. X11 and GNOME Wayland adjust JPEG quality to delivery time. With a compatible viewer, small updates send only changed tiles and frames with no visual changes send no image data. Older viewers still receive full JPEGs. The RDP and VNC backends reuse Apache Guacamole, as does YesMachine. [YesMachine](https://github.com/robit-man/yesmachine)
 
 ### Files

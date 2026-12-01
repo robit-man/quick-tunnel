@@ -12,6 +12,8 @@ import ssl
 import struct
 import sys
 
+from cloudflared_quick_tunnel_audio import MIC_FORMAT, microphone_sample
+
 CLIPBOARD_CHUNK = 2048
 CLIPBOARD_LIMIT = 1024 * 1024
 GUAC_CLIPBOARD_LIMIT = 256 * 1024  # guacd's common clipboard buffer
@@ -116,16 +118,20 @@ async def connect(settings: dict, join: str | None):
         arguments = {
             "hostname":target, "port":port,
             "username":settings.get("username", ""), "password":settings.get("password", ""),
-            "color-depth":24, "disable-audio":"true", "enable-drive":"false", "enable-printing":"false",
+            "color-depth":24, "enable-drive":"false", "enable-printing":"false",
             "disable-copy":"false", "disable-paste":"false",
         }
+        audio_formats = ()
         if backend == "rdp":
+            audio_formats = ("audio/L16", "audio/L8")
             arguments.update({"security":settings.get("security","nla"), "ignore-cert":"true" if pin else "false",
                               "client-name":"TTY", "server-layout":"en-us-qwerty",
-                              "remote-app":settings.get("remote_app", ""), "domain":settings.get("domain","")})
+                              "remote-app":settings.get("remote_app", ""), "domain":settings.get("domain",""),
+                              "disable-audio":"false", "enable-audio-input":"true"})
         width, height = settings.get("width", 1600), settings.get("height", 900)
         writer.writelines((
-            instruction("size", width, height, 96), instruction("audio"), instruction("video"),
+            instruction("size", width, height, 96),
+            instruction("audio", *audio_formats), instruction("video"),
             instruction("image", "image/png", "image/jpeg", "image/webp"),
             instruction("connect", *(value if value.startswith("VERSION_") else arguments.get(value, "")
                                       for value in offered[1:]))
@@ -209,6 +215,8 @@ async def serve(settings, read_setting, send, packet, join=None) -> None:
     async def browser_input():
         nonlocal active, last_mouse
         pending = None
+        microphone = False
+        audio_stream = None
         while line := await pipe_reader.readline():
             request = json.loads(line)
             if request.get("type") == "desktop-control":
@@ -219,6 +227,13 @@ async def serve(settings, read_setting, send, packet, join=None) -> None:
             elif request.get("type") == "desktop-release":
                 if active:
                     release()
+            elif request.get("type") == "desktop-audio" and settings["backend"] == "rdp":
+                if request.get("direction") == "microphone":
+                    microphone = request.get("enabled") is True
+                    if not microphone and audio_stream is not None:
+                        writer.write(instruction("end", audio_stream))
+                        audio_stream = None
+                    send({"type":"desktop-audio-status", "direction":"microphone", "enabled":microphone})
             elif request.get("type") == "desktop-guac":
                 parts = request.get("parts")
                 if permitted(parts, active):
@@ -230,7 +245,19 @@ async def serve(settings, read_setting, send, packet, join=None) -> None:
                     elif parts[0] == "mouse":
                         last_mouse = tuple(parts[1:4])
                     writer.write(instruction(*parts))
-                elif active and isinstance(parts, list) and parts and parts[0] in ("clipboard", "blob", "end"):
+                elif (microphone and audio_stream is None and isinstance(parts, list) and len(parts) == 3
+                      and parts[0] == "audio" and isinstance(parts[1], str)
+                      and parts[1].isascii() and parts[1].isdigit() and len(parts[1]) <= 2 and int(parts[1]) < 64
+                      and parts[2] == MIC_FORMAT and (pending is None or pending[0] != parts[1])):
+                    audio_stream = parts[1]
+                    writer.write(instruction(*parts))
+                elif (audio_stream is not None and isinstance(parts, list) and len(parts) == 3
+                      and parts[:2] == ["blob", audio_stream] and microphone_sample(parts[2]) is not None):
+                    writer.write(instruction(*parts))
+                elif isinstance(parts, list) and parts == ["end", audio_stream] and audio_stream is not None:
+                    writer.write(instruction(*parts))
+                    audio_stream = None
+                elif active and isinstance(parts, list) and len(parts) >= 2 and parts[1] != audio_stream and parts[0] in ("clipboard", "blob", "end"):
                     try:
                         pending, commands = clipboard_instruction(parts, pending)
                         writer.writelines(commands)
@@ -253,6 +280,7 @@ async def serve(settings, read_setting, send, packet, join=None) -> None:
     tasks = []
     try:
         send({"type":"desktop-ready", "backend":settings["backend"], "control":True, "clipboard":True,
+              "audio":settings["backend"] == "rdp", "microphone":settings["backend"] == "rdp",
               "provider_id":connection,
               "sources":[{"id":"desktop", "title":settings.get("remote_app") or "Full desktop"}]})
         tasks = [asyncio.create_task(job()) for job in (host_output, browser_input, observe_consent, heartbeat)]

@@ -23,7 +23,7 @@ HELLO_TIMEOUT = 5
 QUICK_HOST = re.compile(rb"https://([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.trycloudflare\.com)\b")
 COMMANDS = frozenset({"desktop-select", "desktop-list", "desktop-frame", "desktop-control",
                       "desktop-release", "desktop-pointer", "desktop-key", "desktop-text", "desktop-guac",
-                      "desktop-clipboard-get", "desktop-clipboard-set"})
+                      "desktop-clipboard-get", "desktop-clipboard-set", "desktop-audio", "desktop-mic"})
 BUSY_MESSAGE = "Desktop sharing is already connected to this terminal."
 
 

@@ -31,6 +31,7 @@ from cloudflared_quick_tunnel_guac import (  # noqa: E402
 )
 from cloudflared_quick_tunnel_desktop_session import DesktopSessionError, check_session, discover  # noqa: E402
 from cloudflared_quick_tunnel_wayland import WaylandError, WaylandScreen  # noqa: E402
+from cloudflared_quick_tunnel_audio import AUDIO_MESSAGES, DesktopAudio  # noqa: E402
 
 MAX_FRAME = 4 * 1024 * 1024
 MAX_PIXELS = 4096 * 4096
@@ -557,12 +558,16 @@ class DesktopClipboard:
         send(result)
 
 
-def screen_messages(check):
+def screen_messages(check, audio):
     pending = bytearray()
     while True:
-        readable, _, _ = select.select([sys.stdin.buffer], [], [], .25)
+        record = audio.record.stdout if audio.record else None
+        inputs = [sys.stdin.buffer, record] if record else [sys.stdin.buffer]
+        readable, _, _ = select.select(inputs, [], [], .25)
         check()
-        if not readable:
+        if record in readable:
+            audio.capture()
+        if sys.stdin.buffer not in readable:
             continue
         chunk = sys.stdin.buffer.read1(8192)
         if not chunk:
@@ -579,7 +584,7 @@ def screen_messages(check):
             raise ScreenError("Invalid desktop message.")
 
 
-def run_screen(screen, settings):
+def run_screen(screen, settings, audio):
     automatic = "session" in settings
     wayland = isinstance(screen, WaylandScreen)
     clipboard = DesktopClipboard(settings, wayland)
@@ -605,10 +610,13 @@ def run_screen(screen, settings):
     check()
     send({"type": "desktop-ready", "backend": settings.get("backend", "x11"),
           "sources": screen.extensions(), "cursor": screen.cursor_available, "control": screen.can_control,
-          "clipboard": clipboard.read is not None, "tileSize": TILE_SIZE})
-    for message in screen_messages(check):
+          "clipboard": clipboard.read is not None, "tileSize": TILE_SIZE,
+          "audio": audio.playback, "microphone": audio.microphone})
+    for message in screen_messages(check, audio):
         kind = message["type"]
-        if kind == "desktop-list":
+        if kind in AUDIO_MESSAGES:
+            audio.receive(message)
+        elif kind == "desktop-list":
             send({"type": "desktop-sources", "sources": screen.extensions()})
         elif kind == "desktop-select":
             screen.select(message.get("source"))
@@ -755,7 +763,7 @@ def main(argv=None) -> None:
         disabled_file().unlink(missing_ok=True)
         print("TTY desktop sharing enabled for this X11 display.")
         return
-    screen = None
+    screen = audio = None
     try:
         settings = resolve_setting()
         if settings.get("backend") in ("rdp", "vnc"):
@@ -763,7 +771,8 @@ def main(argv=None) -> None:
             asyncio.run(guac_serve(settings, read_setting, send, packet, join))
         else:
             screen = WaylandScreen(settings, key_name, MAX_PIXELS) if settings.get("backend") == "wayland" else Screen(settings)
-            run_screen(screen, settings)
+            audio = DesktopAudio(send)
+            run_screen(screen, settings, audio)
     except (ScreenError, DesktopSessionError, ProviderError, WaylandError) as problem:
         send({"type": "desktop-error", "message": str(problem)})
     except (BrokenPipeError, KeyboardInterrupt):
@@ -771,6 +780,8 @@ def main(argv=None) -> None:
     except (OSError, ValueError, asyncio.TimeoutError, asyncio.IncompleteReadError):
         send({"type": "desktop-error", "message": "The desktop provider disconnected or timed out."})
     finally:
+        if audio is not None:
+            audio.close()
         if screen is not None:
             screen.close()
 

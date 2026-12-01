@@ -1,19 +1,28 @@
+import asyncio
+import base64
 import os
 import socket
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from cloudflared_quick_tunnel_guac import clipboard_instruction, instruction, permitted
+from cloudflared_quick_tunnel_audio import MIC_BYTES, microphone_sample
+from cloudflared_quick_tunnel_guac import clipboard_instruction, connect, instruction, permitted
 from cloudflared_quick_tunnel_desktop_session import DesktopSessionError, check_session, owned_session_socket
 from cloudflared_quick_tunnel_wayland import WaylandError, WaylandScreen
 from cloudflared_quick_tunnel_screen import ScreenError, disabled_file, read_setting, resolve_setting, save_setting, setting_file
 
 
 class DesktopProviderTests(unittest.TestCase):
+    def test_microphone_accepts_only_complete_pcm_packets(self):
+        frame = bytes([73, 9]) * (MIC_BYTES // 2)
+        self.assertEqual(microphone_sample(base64.b64encode(frame).decode()), frame)
+        self.assertIsNone(microphone_sample("!" * (MIC_BYTES * 4 // 3)))
+        self.assertIsNone(microphone_sample(base64.b64encode(frame[:-1]).decode()))
+
     def test_wayland_socket_can_be_group_writable_inside_the_runtime_directory(self):
         with tempfile.TemporaryDirectory() as directory, socket.socket(socket.AF_UNIX) as listener:
             path = Path(directory) / "wayland-0"
@@ -114,3 +123,22 @@ class DesktopProviderTests(unittest.TestCase):
             properties["User"] = str(os.geteuid() + 1)
             with self.assertRaisesRegex(DesktopSessionError, "switched users"):
                 check_session(settings)
+
+
+class GuacamoleAudioTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rdp_enables_audio_redirection_and_vnc_has_no_audio(self):
+        for backend, formats, arguments in (
+            ("rdp", ("audio/L16", "audio/L8"), ("false", "true")),
+            ("vnc", (), ("", "")),
+        ):
+            with self.subTest(backend=backend):
+                reader = asyncio.StreamReader()
+                reader.feed_data(instruction("args", "disable-audio", "enable-audio-input"))
+                reader.feed_data(instruction("ready", "$desktop"))
+                writer = Mock(drain=AsyncMock())
+                settings = {"backend":backend, "host":"127.0.0.1", "port":3389, "guacd":4822}
+                with patch("cloudflared_quick_tunnel_guac.asyncio.open_connection", return_value=(reader, writer)):
+                    await connect(settings, None)
+                sent = writer.writelines.call_args.args[0]
+                self.assertIn(instruction("audio", *formats), sent)
+                self.assertIn(instruction("connect", *arguments), sent)

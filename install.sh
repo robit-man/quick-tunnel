@@ -37,18 +37,19 @@ if ! /usr/bin/python3 -I -c 'from qrcode.image.pil import PilImage' 2>/dev/null;
 fi
 
 if ! /usr/bin/python3 -I -c 'import Xlib; import gi; gi.require_version("Gst", "1.0"); from gi.repository import Gst; Gst.init(None); assert Gst.ElementFactory.find("pipewiresrc")' 2>/dev/null ||
+    ! command -v pactl >/dev/null 2>&1 || ! command -v parec >/dev/null 2>&1 || ! command -v pacat >/dev/null 2>&1 ||
     ! command -v xdotool >/dev/null 2>&1 || ! command -v xclip >/dev/null 2>&1 ||
     ! command -v wl-paste >/dev/null 2>&1; then
     echo "Installing desktop capture dependencies…"
     if command -v apt-get >/dev/null 2>&1; then
-        if ! env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-xlib xdotool xclip wl-clipboard gir1.2-gstreamer-1.0 gstreamer1.0-plugins-base gstreamer1.0-pipewire; then
+        if ! env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-xlib xdotool xclip wl-clipboard gir1.2-gstreamer-1.0 gstreamer1.0-plugins-base gstreamer1.0-pipewire pulseaudio-utils; then
             apt-get update
-            env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-xlib xdotool xclip wl-clipboard gir1.2-gstreamer-1.0 gstreamer1.0-plugins-base gstreamer1.0-pipewire
+            env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-xlib xdotool xclip wl-clipboard gir1.2-gstreamer-1.0 gstreamer1.0-plugins-base gstreamer1.0-pipewire pulseaudio-utils
         fi
     elif command -v dnf >/dev/null 2>&1; then
-        dnf install -y python3-xlib xdotool xclip wl-clipboard python3-gstreamer1 gstreamer1-plugins-base pipewire-gstreamer
+        dnf install -y python3-xlib xdotool xclip wl-clipboard python3-gstreamer1 gstreamer1-plugins-base pipewire-gstreamer pulseaudio-utils
     elif command -v pacman >/dev/null 2>&1; then
-        pacman -S --needed --noconfirm python-xlib xdotool xclip wl-clipboard gst-plugins-base gst-plugin-pipewire
+        pacman -S --needed --noconfirm python-xlib xdotool xclip wl-clipboard gst-plugins-base gst-plugin-pipewire libpulse
     fi
 fi
 
@@ -79,7 +80,7 @@ try:
 except (ImportError, ValueError) as exc:
     sys.exit(f"Could not load GTK or AppIndicator bindings ({exc}). Run ./setup.sh to install dependencies.")
 
-for component in ("daemon", "gateway", "noise", "terminal", "qtty", "qtty_holder", "wssh", "ctl", "indicator", "update", "qr", "relay_settings", "files", "display", "screen", "guac"):
+for component in ("daemon", "gateway", "noise", "terminal", "qtty", "qtty_holder", "wssh", "ctl", "indicator", "update", "qr", "relay_settings", "files", "display", "screen", "guac", "audio"):
     path = Path(sys.argv[1], "src", f"cloudflared_quick_tunnel_{component}.py")
     compile(path.read_bytes(), str(path), "exec")
 PY
@@ -223,6 +224,7 @@ cat > "$manifest" <<'FILES'
 0755 src/cloudflared_quick_tunnel_askpass.py /usr/local/libexec/cloudflared_quick_tunnel_askpass.py
 0644 src/cloudflared_quick_tunnel_files.py /usr/local/libexec/cloudflared_quick_tunnel_files.py
 0644 src/cloudflared_quick_tunnel_display.py /usr/local/libexec/cloudflared_quick_tunnel_display.py
+0644 src/cloudflared_quick_tunnel_audio.py /usr/local/libexec/cloudflared_quick_tunnel_audio.py
 0644 src/cloudflared_quick_tunnel_guac.py /usr/local/libexec/cloudflared_quick_tunnel_guac.py
 0644 src/cloudflared_quick_tunnel_desktop_session.py /usr/local/libexec/cloudflared_quick_tunnel_desktop_session.py
 0644 src/cloudflared_quick_tunnel_wayland.py /usr/local/libexec/cloudflared_quick_tunnel_wayland.py
