@@ -36,6 +36,7 @@ class RelayIdentityTests(unittest.TestCase):
             path = Path(directory) / "relay-identity"
             initial = load_identity(path)
             self.assertEqual(load_identity(path).link, initial.link)
+            self.assertEqual(load_identity(path).peer_pin, initial.peer_pin)
             raw = encode_relay_key(initial.token)
             self.assertEqual(len(raw), 64)
             self.assertNotEqual(raw, initial.address)
@@ -46,6 +47,7 @@ class RelayIdentityTests(unittest.TestCase):
             self.assertNotEqual(rotated.address, initial.address)
             self.assertNotEqual(rotated.token, initial.token)
             self.assertNotEqual(rotated.lookup, initial.lookup)
+            self.assertNotEqual(rotated.peer_pin, initial.peer_pin)
             self.assertEqual(load_identity(path).link, rotated.link)
 
     def test_rejects_a_nonprivate_identity(self):

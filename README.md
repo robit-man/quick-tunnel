@@ -187,7 +187,7 @@ With tray v2.7.2, sign in to TTY with the Unix account that owns the unlocked Li
 | Host desktop | Desktop access |
 | --- | --- |
 | Linux X11 | The active local session appears automatically, with individual windows available. For a custom Xvfb session outside the login manager, use `tty-desktop enable` from that display. |
-| GNOME Wayland | The primary display opens automatically through Mutter and PipeWire. View, mouse, touch and typing use the existing encrypted desktop channel. |
+| GNOME Wayland | The primary display opens automatically through Mutter and PipeWire. Select an active display from the source menu. |
 | Other Wayland compositors | Use an enrolled compositor-supported server such as KDE KRdp or a local VNC server with guacd. |
 | Windows | Enable Windows Remote Desktop on a supported edition. Start guacd inside the tray's WSL distribution. In that distribution run the bundled `wsl/cloudflared_quick_tunnel_screen.py` with Python 3 and `enable-rdp --username YOUR_RDP_USER --host WINDOWS_IP`. Use the Windows host IP as seen from WSL or use `127.0.0.1` with mirrored networking. |
 | macOS | Enable Screen Sharing and set its VNC viewer password. Start native guacd. In Terminal run `"/Applications/Cloudflare Quick Tunnel Tray.app/Contents/MacOS/QuickTunnelTray" --tty-desktop enable-vnc`. |
@@ -207,7 +207,7 @@ docker run -d --restart unless-stopped --name tty-guacd --network host --cap-dro
   -b 127.0.0.1 -l 4822 -f
 ```
 
-Sign in to SSH in TTY and choose the monitor icon in the pane header. Pick **Full desktop** or a window. **Control** enables mouse, touch, and keyboard input. Touch can tap and drag directly on the screen, and two fingers scroll. The on-screen **Keyboard** button opens mobile text entry. Run `tty-desktop disable` on the host to end access.
+Sign in to SSH in TTY and choose the monitor icon in the pane header. On X11, choose **Full desktop**, a display, or an application window. **Control** enables mouse, touch, and keyboard input. Pinch to zoom. **Direct** sends touch at the finger. **Relative** drags the existing cursor and taps at its current position. The on-screen **Keyboard** button opens mobile text entry. Run `tty-desktop disable` on the host to end access.
 
 Relay sessions start with encrypted desktop traffic over TTY Relay. The host tries to start a temporary Cloudflare Quick Tunnel for the desktop channel. The signed-in SSH connection delivers a one-use Noise key to the browser. The ephemeral endpoint serves only the desktop channel, and TTY returns to Relay if the tunnel fails. Closing the desktop viewer ends its separate connection. X11 and GNOME Wayland frame resolution and JPEG quality adapt to delivery time. The RDP and VNC backends reuse Apache Guacamole, as does YesMachine. [YesMachine](https://github.com/robit-man/yesmachine)
 
@@ -237,6 +237,8 @@ cloudflared-quick-tunnelctl stop
 The key and link stay the same across stop and start, network changes, and reinstalls that keep the private state. **Cycle Relay address** generates a new address and key, closes active connections, and retires the old key and link. Stop takes the machine offline and keeps its identity for the next start. Share keys and links through a trusted channel. They grant access to the machine’s SSH login prompt.
 
 A random 256-bit identity is stored per local user. Linux's broker keeps it in a private state directory keyed by Unix UID. The desktop gateway stores it under the user's `~/.local/state/pointblank-tty` directory. Distinct derived keys handle host registration and end-to-end Noise authentication. The public room address is a hash of the registration key. The link contains a separate secret and should be shared like a password.
+
+To add independent WebRTC signaling providers, follow the [TTY peer signaling setup](https://github.com/robit-man/tty#peer-signaling-for-a-persistent-relay-key). The gateway reads `~/.config/pointblank-tty/signaling.json` at startup and uses the same persisted Relay identity for every path. Applying a provider change takes a stop and start. **Cycle Relay address** is only needed to revoke an old key.
 
 Both sides connect outbound over WebSocket on HTTPS port 443. The relay routes encrypted terminal frames to the tray gateway. The gateway uses the existing verified OpenSSH connection to port 22. Relay mode can run alongside an installed copy of cloudflared for the other tray modes and starts its own transport process directly. It forwards browser terminal sessions only.
 

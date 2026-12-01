@@ -102,6 +102,7 @@ class TunnelSession:
     gateway_control: socket.socket | None = field(default=None, repr=False)
     token: str | None = field(default=None, repr=False)
     relay_link: str | None = field(default=None, repr=False)
+    relay_peer_pin: dict[str, str] | None = None
     state: str = "stopped"
     endpoint: str | None = None
     assigned_endpoint: str | None = None
@@ -178,6 +179,7 @@ class TunnelSession:
             "endpoint_url": endpoint_url,
             "browser_url": browser_url if self.state == "ready" else None,
             "relay_key": encode_relay_key(self.token) if self.state == "ready" and self.relay_link and self.token else None,
+            "relay_peer_pin": self.relay_peer_pin,
             "relay_settings": self.relay_preferences(),
             "relay_starting": self.relay_starting,
             "browser_sessions": browser_sessions or [],
@@ -247,6 +249,7 @@ class TunnelSession:
                     raise RequestError(message) from exc
                 self.endpoint = identity.address
                 self.relay_link = identity.link
+                self.relay_peer_pin = identity.peer_pin
                 self.state = "ready"
                 self.started_at = utc_now()
                 LOG.info("started TTY Relay uid=%s", self.uid)
@@ -411,6 +414,7 @@ class TunnelSession:
         self.process = None
         self.token = None
         self.relay_link = None
+        self.relay_peer_pin = None
         self.endpoint = None
         self.assigned_endpoint = None
         self.registered = False

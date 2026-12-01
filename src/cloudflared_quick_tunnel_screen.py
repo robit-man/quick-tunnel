@@ -129,7 +129,7 @@ class Screen:
     def __init__(self, settings: dict) -> None:
         try:
             from PIL import Image
-            from Xlib import X, XK, display
+            from Xlib import X, XK, display, error
             from Xlib.ext import composite, xtest
         except ImportError:
             raise ScreenError("Install Python Xlib and Pillow on the host.") from None
@@ -141,10 +141,13 @@ class Screen:
         except Exception:
             raise ScreenError("Couldn't open the enrolled X11 display. Check the session and X authorization.") from None
         self.X, self.XK, self.Image, self.xtest, self.composite = X, XK, Image, xtest, composite
+        self.x_error = error.XError
         self.root = self.display.screen().root
         self.settings = settings
         self.target = self.root
         self.sources = {}
+        self.monitors = {}
+        self.source = "desktop"
         self.pixmap = None
         self.redirected = None
         self.control = False
@@ -159,9 +162,40 @@ class Screen:
         if self.cursor_available:
             self.display.xfixes_query_version()
 
+    def monitor_regions(self):
+        if not self.display.has_extension("RANDR"):
+            return {}
+        try:
+            monitors = self.root.xrandr_get_monitors(is_active=True).monitors
+            return {
+                "screen." + str(monitor.name): (
+                    self.display.get_atom_name(monitor.name),
+                    monitor.x, monitor.y, monitor.width_in_pixels, monitor.height_in_pixels,
+                )
+                for monitor in monitors if monitor.width_in_pixels and monitor.height_in_pixels
+            }
+        except (AttributeError, self.x_error):
+            return {}
+
+    def capture_bounds(self):
+        geometry = self.target.get_geometry()
+        if self.source.startswith("screen."):
+            monitor = self.monitors.get(self.source)
+            if monitor is None:
+                raise ScreenError("The selected display was disconnected. Choose another source.")
+            _, x, y, width, height = monitor
+            left, top = max(0, x), max(0, y)
+            right, bottom = min(geometry.width, x + width), min(geometry.height, y + height)
+            return left, top, right - left, bottom - top
+        return 0, 0, geometry.width, geometry.height
+
     def extensions(self) -> list[dict]:
         self.sources = {"desktop": self.root}
         choices = [{"id": "desktop", "title": "Full desktop"}]
+        self.monitors = self.monitor_regions()
+        for source, (name, _, _, width, height) in list(self.monitors.items())[:16]:
+            self.sources[source] = self.root
+            choices.append({"id": source, "title": f"Display {name[:80]} ({width} × {height})"})
         if not self.display.has_extension("Composite"):
             return choices
         self.display.composite_query_version()
@@ -207,15 +241,16 @@ class Screen:
     def select(self, source: str) -> None:
         window = self.sources.get(source)
         if window is None:
-            raise ScreenError("Choose a window from the current list.")
+            raise ScreenError("Choose a display or window from the current list.")
         self.release()
         self.clear_pixmap()
         self.target = window
+        self.source = source
         self.size = self.last_frame = None
 
     def image(self, width: int, quality: int) -> bytes:
-        geometry = self.target.get_geometry()
-        size = geometry.width, geometry.height
+        x, y, width_px, height_px = self.capture_bounds()
+        size = width_px, height_px
         if min(size) < 1 or size[0] * size[1] > MAX_PIXELS:
             raise ScreenError("The selected screen is too large to capture.")
         drawable = self.target
@@ -231,12 +266,12 @@ class Screen:
                 self.display.sync()
             drawable = self.pixmap
         self.size = size
-        raw = drawable.get_image(0, 0, *size, self.X.ZPixmap, 0xFFFFFFFF)
+        raw = drawable.get_image(x, y, *size, self.X.ZPixmap, 0xFFFFFFFF)
         if not raw or len(raw.data) != size[0] * size[1] * 4:
             raise ScreenError("The X11 display must use 32-bit pixel storage.")
         image = self.Image.frombytes("RGB", size, raw.data, "raw", "BGRX")
         if self.cursor_available:
-            self.draw_cursor(image)
+            self.draw_cursor(image, x, y)
         image.thumbnail((width, width), self.Image.Resampling.BILINEAR)
         frame = io.BytesIO()
         image.save(frame, "JPEG", quality=quality)
@@ -248,7 +283,7 @@ class Screen:
         self.last_frame = data
         return data
 
-    def draw_cursor(self, image) -> None:
+    def draw_cursor(self, image, x, y) -> None:
         try:
             cursor = self.display.xfixes_get_cursor_image(self.root)
             if not 0 < cursor.width <= 256 or not 0 < cursor.height <= 256:
@@ -257,7 +292,7 @@ class Screen:
             # XFixes delivers ARGB with premultiplied opacity.
             pixel = struct.pack(f">{len(cursor.cursor_image)}I", *cursor.cursor_image)
             overlay = self.Image.frombytes("RGBA", (cursor.width, cursor.height), pixel, "raw", "ARGB")
-            image.paste(overlay, (cursor.x - cursor.xhot - origin.x, cursor.y - cursor.yhot - origin.y), overlay)
+            image.paste(overlay, (cursor.x - cursor.xhot - origin.x - x, cursor.y - cursor.yhot - origin.y - y), overlay)
         except (AttributeError, ValueError):
             pass
 
@@ -278,10 +313,17 @@ class Screen:
             return
         if type(buttons) is not int or not 0 <= buttons <= 7 or type(wheel) is not int or wheel not in (-2, -1, 0, 1, 2):
             return
-        bounds = self.target.get_geometry()
+        try:
+            left, top, width, height = self.capture_bounds()
+        except ScreenError:
+            self.release()
+            return
+        if min(width, height) < 1:
+            self.release()
+            return
         origin = self.root.translate_coords(self.target, 0, 0)
-        px = origin.x + min(bounds.width - 1, int(x * bounds.width))
-        py = origin.y + min(bounds.height - 1, int(y * bounds.height))
+        px = origin.x + left + min(width - 1, int(x * width))
+        py = origin.y + top + min(height - 1, int(y * height))
         self.xtest.fake_input(self.display, self.X.MotionNotify, root=self.root, x=px, y=py)
         if not self.pointer_in_target():
             self.release()

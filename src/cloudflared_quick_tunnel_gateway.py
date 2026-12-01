@@ -28,7 +28,7 @@ from websockets.legacy.server import WebSocketServerProtocol, serve
 
 # The daemon runs this file with python3 -I, which leaves its directory off sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from cloudflared_quick_tunnel_relay import RelayIdentity, load_identity, publish_relay  # noqa: E402
+from cloudflared_quick_tunnel_relay import RelayIdentity, load_identity, publish_network, publish_relay  # noqa: E402
 from cloudflared_quick_tunnel_noise import MAX_MESSAGE, SecureSocket, SecureTransportError, respond  # noqa: E402
 from cloudflared_quick_tunnel_files import FileError, serve_files  # noqa: E402
 from cloudflared_quick_tunnel_display import desktop_channel, desktop_upgrade  # noqa: E402
@@ -575,7 +575,7 @@ async def publish_desktop_relay(port: int, identity: RelayIdentity) -> None:
     pipe, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(eof), sys.stdin.buffer)
     tasks = [
         asyncio.create_task(eof.read()),
-        asyncio.create_task(publish_relay(port, identity, on_ready=lambda: print(identity.link, flush=True))),
+        asyncio.create_task(publish_network(port, identity, on_ready=lambda: print(identity.link, flush=True))),
     ]
     try:
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -637,7 +637,7 @@ def main(args: list[str] | None = None) -> int:
                 control.set_inheritable(False)
                 publish = None
                 if identity:
-                    publish = lambda port: publish_relay(port, identity, on_ready=lambda: print("ready", flush=True))
+                    publish = lambda port: publish_network(port, identity, on_ready=lambda: print("ready", flush=True))
                 asyncio.run(run_gateway(token, directory, control, publish=publish))
     return 0
 

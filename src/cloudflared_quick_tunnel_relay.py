@@ -56,6 +56,21 @@ class RelayIdentity:
         return hashlib.sha256(("tty-relay-lookup-v1:" + self.token).encode("ascii")).hexdigest()
 
     @property
+    def peer_signing_seed(self) -> bytes:
+        return hmac.digest(self.seed, b"pointblank-tty-relay-peer-signing-v1", "sha256")
+
+    @property
+    def peer_pin(self) -> dict[str, str]:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+        public = Ed25519PrivateKey.from_private_bytes(self.peer_signing_seed).public_key()
+        room = hmac.digest(self.token.encode("ascii"), b"pointblank.tty.rendezvous.v1:room", "sha256")
+        return {"room": room.hex(), "public_key": public.public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw
+        ).hex()}
+
+    @property
     def link(self) -> str:
         return f"{TTY_SITE}#tty=v3.{self.address}.{self.token}"
 
@@ -190,3 +205,82 @@ async def publish_relay(port: int, identity: RelayIdentity, *, on_ready, relay_u
             pass
         await asyncio.sleep(delay)
         delay = min(15, delay * 2)
+
+
+async def publish_peer_network(port: int, identity: RelayIdentity, config_path: Path, config: dict, on_ready) -> None:
+    node = config.get("node", "/usr/bin/node")
+    companion = config.get("companion")
+    if not all(isinstance(path, str) and os.path.isabs(path) for path in (node, companion)):
+        raise ValueError("Peer signaling requires absolute node and companion paths")
+    request = json.dumps({
+        "port": port, "token": identity.token, "configFile": str(config_path),
+        "signingSeed": identity.peer_signing_seed.hex(),
+    })
+    delay = 1
+    while True:
+        process = None
+        try:
+            process = await asyncio.create_subprocess_exec(
+                # The Linux broker disallows writable executable memory.
+                node, "--jitless", companion, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            process.stdin.write(request.encode("utf-8") + b"\n")
+            await process.stdin.drain()
+            if await asyncio.wait_for(process.stdout.readline(), 15) == b"ready\n":
+                on_ready()
+                delay = 1
+                while await process.stdout.read(4096):
+                    pass
+        except (OSError, asyncio.TimeoutError):
+            pass
+        finally:
+            if process is not None and process.returncode is None:
+                process.stdin.close()
+                try:
+                    await asyncio.wait_for(process.wait(), 3)
+                except asyncio.TimeoutError:
+                    process.kill()
+                    await process.wait()
+        await asyncio.sleep(delay)
+        delay = min(15, delay * 2)
+
+
+async def publish_network(port: int, identity: RelayIdentity, *, on_ready) -> None:
+    path = Path.home() / ".config" / "pointblank-tty" / "signaling.json"
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        config = {}
+    if not isinstance(config, dict):
+        raise ValueError("Invalid peer signaling configuration")
+    use_relay = config.get("relay") is not False
+    if not use_relay and not config.get("providers"):
+        raise ValueError("No peer signaling providers are configured")
+
+    announced = False
+
+    def ready():
+        nonlocal announced
+        if not announced:
+            announced = True
+            on_ready()
+
+    async def peers():
+        try:
+            await publish_peer_network(port, identity, path, config, ready)
+        except ValueError:
+            if not use_relay:
+                raise
+
+    tasks = []
+    if use_relay:
+        tasks.append(asyncio.create_task(publish_relay(port, identity, on_ready=ready)))
+    if config.get("providers"):
+        tasks.append(asyncio.create_task(peers()))
+    try:
+        await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)

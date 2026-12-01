@@ -3,15 +3,40 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from cloudflared_quick_tunnel_guac import permitted
 from cloudflared_quick_tunnel_desktop_session import DesktopSessionError, check_session
+from cloudflared_quick_tunnel_wayland import WaylandError, WaylandScreen
 from cloudflared_quick_tunnel_screen import ScreenError, disabled_file, read_setting, resolve_setting, save_setting, setting_file
 
 
 class DesktopProviderTests(unittest.TestCase):
+    def test_wayland_lists_active_displays_and_switches_capture(self):
+        screen = WaylandScreen.__new__(WaylandScreen)
+        screen.GLib = type("GLib", (), {"Error": RuntimeError})
+        screen.proxy = Mock()
+        screen.call = Mock(return_value=(1, [], [
+            (0, 0, 1.0, 0, True, [("eDP-1", "Fixture", "Laptop", "")], {}),
+            (1920, 0, 1.0, 0, False, [("HDMI-1", "Fixture", "External", "")], {}),
+        ], {}))
+        screen.source = "desktop"
+        screen.control = False
+        screen.stop_capture = Mock()
+        screen.start_capture = Mock()
+        screen.release = Mock()
+        screen.check_unlocked = Mock()
+        self.assertEqual([item["id"] for item in screen.extensions()],
+                         ["desktop", "screen.eDP-1", "screen.HDMI-1"])
+        screen.select("screen.HDMI-1")
+        screen.stop_capture.assert_called_once()
+        screen.start_capture.assert_called_once_with("HDMI-1")
+        screen.select("screen.HDMI-1")
+        screen.start_capture.assert_called_once()
+        with self.assertRaises(WaylandError):
+            screen.select("screen.removed")
+
     def test_display_acknowledgement_survives_view_only_but_input_requires_control(self):
         self.assertTrue(permitted(["sync", "12"], False))
         self.assertTrue(permitted(["ack", "2", "OK", "0"], False))

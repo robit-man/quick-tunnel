@@ -9,7 +9,7 @@ from contextlib import suppress
 REMOTE = "org.gnome.Mutter.RemoteDesktop"
 CAST = "org.gnome.Mutter.ScreenCast"
 SAVER = "org.gnome.ScreenSaver"
-SOURCES = [{"id": "desktop", "title": "Primary display"}]
+DISPLAY_CONFIG = "org.gnome.Mutter.DisplayConfig"
 
 
 class WaylandError(Exception):
@@ -42,6 +42,8 @@ class WaylandScreen:
         self.connection = self.remote = self.pipeline = self.sink = None
         self.sample = self.frame = self.profile = None
         self.size = self.node = None
+        self.source = "desktop"
+        self.monitors = {}
         runtime = settings["runtime"]
         os.environ["XDG_RUNTIME_DIR"] = runtime
         os.environ["PIPEWIRE_RUNTIME_DIR"] = runtime
@@ -52,42 +54,45 @@ class WaylandScreen:
                 None, None,
             )
             self.saver = self.proxy(SAVER, "/org/gnome/ScreenSaver", SAVER)
-            remote = self.proxy(REMOTE, "/org/gnome/Mutter/RemoteDesktop", REMOTE)
-            screencast = self.proxy(CAST, "/org/gnome/Mutter/ScreenCast", CAST)
-            if not all(endpoint.get_name_owner() for endpoint in (remote, screencast, self.saver)):
+            self.remote_provider = self.proxy(REMOTE, "/org/gnome/Mutter/RemoteDesktop", REMOTE)
+            self.cast_provider = self.proxy(CAST, "/org/gnome/Mutter/ScreenCast", CAST)
+            if not all(endpoint.get_name_owner() for endpoint in (self.remote_provider, self.cast_provider, self.saver)):
                 raise WaylandError("Automatic Wayland capture is available on GNOME. This desktop has no enrolled provider.")
             self.saver.connect("g-signal", self.saver_signal)
             self.check_unlocked()
-            remote_path, = self.call(remote, "CreateSession")
-            self.remote = self.proxy(REMOTE, remote_path, REMOTE + ".Session")
-            self.remote.connect("g-signal", self.closed_signal)
-            session_id = self.remote.get_cached_property("SessionId")
-            cast_path, = self.call(screencast, "CreateSession", "(a{sv})", ({"remote-desktop-session-id": session_id},))
-            capture = self.proxy(CAST, cast_path, CAST + ".Session")
-            stream_path, = self.call(capture, "RecordMonitor", "(sa{sv})", ("", {"cursor-mode": GLib.Variant("u", 1)}))
-            self.stream = self.proxy(CAST, stream_path, CAST + ".Stream")
-            self.stream.connect("g-signal", self.stream_signal)
-            self.call(self.remote, "Start")
-            deadline = time.monotonic() + 4
-            while self.node is None and time.monotonic() < deadline:
-                self.dispatch()
-                time.sleep(.01)
-            if self.node is None:
-                raise WaylandError("GNOME could not start the desktop video stream.")
-
             Gst.init(None)
-            self.pipeline = Gst.parse_launch(
-                f"pipewiresrc path={self.node} always-copy=true ! videoconvert ! "
-                "video/x-raw,format=BGRx ! appsink name=frames max-buffers=1 drop=true sync=false"
-            )
-            self.sink = self.pipeline.get_by_name("frames")
-            if self.pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
-                raise WaylandError("PipeWire could not start desktop capture.")
+            self.start_capture("")
         except (GLib.Error, WaylandError) as problem:
             self.close()
             if isinstance(problem, WaylandError):
                 raise
             raise WaylandError("GNOME could not open the desktop. Check that the graphical session is unlocked.") from None
+
+    def start_capture(self, connector):
+        remote_path, = self.call(self.remote_provider, "CreateSession")
+        self.remote = self.proxy(REMOTE, remote_path, REMOTE + ".Session")
+        self.remote.connect("g-signal", self.closed_signal)
+        session_id = self.remote.get_cached_property("SessionId")
+        cast_path, = self.call(self.cast_provider, "CreateSession", "(a{sv})", ({"remote-desktop-session-id": session_id},))
+        capture = self.proxy(CAST, cast_path, CAST + ".Session")
+        options = {"cursor-mode": self.GLib.Variant("u", 1)}
+        stream_path, = self.call(capture, "RecordMonitor", "(sa{sv})", (connector, options))
+        self.stream = self.proxy(CAST, stream_path, CAST + ".Stream")
+        self.stream.connect("g-signal", self.stream_signal)
+        self.call(self.remote, "Start")
+        deadline = time.monotonic() + 4
+        while self.node is None and time.monotonic() < deadline:
+            self.dispatch()
+            time.sleep(.01)
+        if self.node is None:
+            raise WaylandError("GNOME could not start the desktop video stream.")
+        self.pipeline = self.Gst.parse_launch(
+            f"pipewiresrc path={self.node} always-copy=true ! videoconvert ! "
+            "video/x-raw,format=BGRx ! appsink name=frames max-buffers=1 drop=true sync=false"
+        )
+        self.sink = self.pipeline.get_by_name("frames")
+        if self.pipeline.set_state(self.Gst.State.PLAYING) == self.Gst.StateChangeReturn.FAILURE:
+            raise WaylandError("PipeWire could not start desktop capture.")
 
     def proxy(self, name, path, interface):
         return self.Gio.DBusProxy.new_sync(
@@ -102,12 +107,12 @@ class WaylandScreen:
         if name == "ActiveChanged" and args.unpack()[0]:
             self.closed = True
 
-    def closed_signal(self, _, sender, name, args):
-        if name == "Closed":
+    def closed_signal(self, proxy, sender, name, args):
+        if proxy == self.remote and name == "Closed":
             self.closed = True
 
-    def stream_signal(self, _, sender, name, args):
-        if name == "PipeWireStreamAdded":
+    def stream_signal(self, proxy, sender, name, args):
+        if proxy == self.stream and name == "PipeWireStreamAdded":
             self.node, = args.unpack()
 
     def dispatch(self):
@@ -127,12 +132,33 @@ class WaylandScreen:
             raise WaylandError("Unlock the host desktop and retry.")
 
     def extensions(self):
-        return SOURCES
+        self.monitors = {"desktop": ""}
+        try:
+            config = self.proxy(DISPLAY_CONFIG, "/org/gnome/Mutter/DisplayConfig", DISPLAY_CONFIG)
+            _, _, logical, _ = self.call(config, "GetCurrentState")
+            for monitor in logical[:16]:
+                connector = monitor[5][0][0]
+                if connector:
+                    self.monitors["screen." + connector] = connector
+        except (self.GLib.Error, IndexError, TypeError, ValueError):
+            pass
+        return [{"id": source, "title": f"Display {connector}" if connector else "Primary display"}
+                for source, connector in self.monitors.items()]
 
     def select(self, source):
-        if source != "desktop":
-            raise WaylandError("Choose the primary display.")
+        if source not in self.monitors:
+            raise WaylandError("Choose a display from the current list.")
         self.release()
+        if source != self.source:
+            self.stop_capture()
+            self.check_unlocked()
+            try:
+                self.start_capture(self.monitors[source])
+            except self.GLib.Error:
+                raise WaylandError("GNOME could not open the selected display.") from None
+            self.source = source
+            if self.control:
+                self.set_control(True)
         self.profile = self.frame = None
 
     def image(self, width, quality):
@@ -240,14 +266,20 @@ class WaylandScreen:
     def flush(self):
         pass
 
-    def close(self):
+    def stop_capture(self):
         if self.pipeline is not None:
             self.pipeline.set_state(self.Gst.State.NULL)
         if self.remote is not None:
             with suppress(WaylandError):
                 self.release()
+            remote, self.remote = self.remote, None
             with suppress(self.GLib.Error):
-                self.call(self.remote, "Stop")
+                self.call(remote, "Stop")
+        self.stream = self.pipeline = self.sink = self.sample = None
+        self.node = self.size = None
+
+    def close(self):
+        self.stop_capture()
         if self.connection is not None:
             with suppress(self.GLib.Error):
                 self.connection.close_sync(None)

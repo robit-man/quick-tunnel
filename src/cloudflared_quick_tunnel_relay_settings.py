@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 
-VERSION = "2.8.1"
+VERSION = "2.9.0"
 RELAY_SETTINGS = ("start_at_boot", "restart_after_update")
 LINUX_STATE = Path("/var/lib/cloudflared-quick-tunnel")
 LINUX_SOCKET = Path("/run/cloudflared-quick-tunnel/control.sock")
