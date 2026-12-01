@@ -1,7 +1,6 @@
 """Capture and control the signed-in user's GNOME desktop through Mutter."""
 
 import ctypes
-import io
 import os
 import time
 from contextlib import suppress
@@ -20,7 +19,7 @@ class WaylandScreen:
     cursor_available = True
     can_control = True
 
-    def __init__(self, settings, key_name, max_pixels, max_frame):
+    def __init__(self, settings, key_name, max_pixels):
         try:
             import gi
             gi.require_version("Gst", "1.0")
@@ -35,12 +34,12 @@ class WaylandScreen:
         self.key_symbol = keysyms.xkb_keysym_from_name
         self.key_symbol.argtypes = (ctypes.c_char_p, ctypes.c_int)
         self.key_symbol.restype = ctypes.c_uint32
-        self.max_pixels, self.max_frame = max_pixels, max_frame
+        self.max_pixels = max_pixels
         self.control = self.closed = False
         self.keys = {}
         self.buttons = 0
         self.connection = self.remote = self.pipeline = self.sink = None
-        self.sample = self.frame = self.profile = None
+        self.sample = self.frame = self.frame_width = None
         self.size = self.node = None
         self.source = "desktop"
         self.monitors = {}
@@ -159,16 +158,15 @@ class WaylandScreen:
             self.source = source
             if self.control:
                 self.set_control(True)
-        self.profile = self.frame = None
 
-    def image(self, width, quality):
+    def capture(self, width):
         self.dispatch()
         error = self.pipeline.get_bus().pop_filtered(self.Gst.MessageType.ERROR | self.Gst.MessageType.EOS)
         if error:
             raise WaylandError("The PipeWire desktop stream ended.")
-        sample = self.sink.emit("try-pull-sample", 50 * self.Gst.MSECOND)
-        if sample is None and (self.sample is None or self.profile == (width, quality)):
-            return b""
+        sample = self.sink.emit("try-pull-sample", (0 if self.sample else 50) * self.Gst.MSECOND)
+        if sample is None and (self.sample is None or self.frame_width == width):
+            return self.frame
         self.sample = sample or self.sample
         structure = self.sample.get_caps().get_structure(0)
         size = structure.get_value("width"), structure.get_value("height")
@@ -184,17 +182,9 @@ class WaylandScreen:
         finally:
             buffer.unmap(mapped)
         image.thumbnail((width, width), self.Image.Resampling.BILINEAR)
-        output = io.BytesIO()
-        image.save(output, "JPEG", quality=quality)
-        frame = output.getvalue()
-        if len(frame) > self.max_frame:
-            raise WaylandError("The encoded frame is too large.")
         self.dispatch()
-        self.profile = width, quality
-        if frame == self.frame:
-            return b""
-        self.frame = frame
-        return frame
+        self.frame_width, self.frame = width, image
+        return image
 
     def notify(self, name, signature, *args):
         try:
@@ -276,6 +266,7 @@ class WaylandScreen:
             with suppress(self.GLib.Error):
                 self.call(remote, "Stop")
         self.stream = self.pipeline = self.sink = self.sample = None
+        self.frame = self.frame_width = None
         self.node = self.size = None
 
     def close(self):

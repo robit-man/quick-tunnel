@@ -34,6 +34,9 @@ from cloudflared_quick_tunnel_wayland import WaylandError, WaylandScreen  # noqa
 
 MAX_FRAME = 4 * 1024 * 1024
 MAX_PIXELS = 4096 * 4096
+TILE_SIZE = 96
+ATLAS_COLUMNS = 8
+MAX_DIRTY_TILES = 64
 KEYS = {
     "ArrowLeft": "Left", "ArrowRight": "Right", "ArrowUp": "Up", "ArrowDown": "Down",
     "Enter": "Return", "Backspace": "BackSpace", "PageUp": "Prior", "PageDown": "Next",
@@ -55,6 +58,82 @@ class ScreenError(Exception):
 
 class NoEnrollment(ScreenError):
     pass
+
+
+class FrameEncoder:
+    """Keep one raw reference frame for the viewer's acknowledged revision."""
+
+    def __init__(self):
+        from PIL import Image, ImageChops
+
+        self.Image, self.ImageChops = Image, ImageChops
+        self.sequence = 0
+        self.reset()
+
+    def reset(self):
+        self.previous = None
+        self.quality = None
+
+    @staticmethod
+    def jpeg(image, quality):
+        output = io.BytesIO()
+        image.save(output, "JPEG", quality=quality)
+        frame = output.getvalue()
+        if len(frame) > MAX_FRAME:
+            raise ScreenError("The encoded frame is too large.")
+        return frame
+
+    def changed_tiles(self, image):
+        if self.previous is image:
+            return []
+        difference = self.ImageChops.difference(self.previous, image)
+        bounds = difference.getbbox()
+        if bounds is None:
+            return []
+        width, height = image.size
+        columns = (width + TILE_SIZE - 1) // TILE_SIZE
+        area = 0
+        regions = []
+        for y in range(bounds[1] // TILE_SIZE * TILE_SIZE, bounds[3], TILE_SIZE):
+            for x in range(bounds[0] // TILE_SIZE * TILE_SIZE, bounds[2], TILE_SIZE):
+                box = x, y, min(x + TILE_SIZE, width), min(y + TILE_SIZE, height)
+                if difference.crop(box).getbbox() is None:
+                    continue
+                regions.append((y // TILE_SIZE * columns + x // TILE_SIZE, box))
+                area += (box[2] - x) * (box[3] - y)
+                if len(regions) > MAX_DIRTY_TILES or area * 100 > width * height * 45:
+                    return None
+        return regions
+
+    def encode(self, image, quality, base):
+        if image is None:
+            return {}, b""
+        compatible = self.previous is not None and self.previous.size == image.size
+        revision = type(base) is int
+        regions = None
+        if compatible and revision and base == self.sequence:
+            regions = self.changed_tiles(image)
+            if regions == []:
+                return {}, b""
+        elif compatible and not revision and quality == self.quality:
+            if self.previous is image or self.ImageChops.difference(self.previous, image).getbbox() is None:
+                return {}, b""
+
+        metadata = {}
+        if revision:
+            metadata = {"seq": self.sequence + 1, "base": 0, "size": image.size}
+        output = image
+        if regions:
+            columns = min(ATLAS_COLUMNS, len(regions))
+            rows = (len(regions) + columns - 1) // columns
+            output = self.Image.new("RGB", (columns * TILE_SIZE, rows * TILE_SIZE))
+            for index, (_, box) in enumerate(regions):
+                output.paste(image.crop(box), (index % columns * TILE_SIZE, index // columns * TILE_SIZE))
+            metadata.update(base=self.sequence, tiles=[tile for tile, _ in regions])
+        frame = self.jpeg(output, quality)
+        self.sequence += 1
+        self.previous, self.quality = image, quality
+        return metadata, frame
 
 
 def key_name(code: str) -> str | None:
@@ -160,7 +239,6 @@ class Screen:
         self.pressed_codes = {}
         self.buttons = 0
         self.size = None
-        self.last_frame = None
         self.display.set_error_handler(lambda *_: None)
         self.cursor_available = self.display.has_extension("XFIXES")
         self.can_control = self.display.has_extension("XTEST")
@@ -251,9 +329,9 @@ class Screen:
         self.clear_pixmap()
         self.target = window
         self.source = source
-        self.size = self.last_frame = None
+        self.size = None
 
-    def image(self, width: int, quality: int) -> bytes:
+    def capture(self, width: int):
         x, y, width_px, height_px = self.capture_bounds()
         size = width_px, height_px
         if min(size) < 1 or size[0] * size[1] > MAX_PIXELS:
@@ -278,15 +356,7 @@ class Screen:
         if self.cursor_available:
             self.draw_cursor(image, x, y)
         image.thumbnail((width, width), self.Image.Resampling.BILINEAR)
-        frame = io.BytesIO()
-        image.save(frame, "JPEG", quality=quality)
-        data = frame.getvalue()
-        if len(data) > MAX_FRAME:
-            raise ScreenError("The encoded frame is too large.")
-        if data == self.last_frame:
-            return b""
-        self.last_frame = data
-        return data
+        return image
 
     def draw_cursor(self, image, x, y) -> None:
         try:
@@ -513,6 +583,7 @@ def run_screen(screen, settings):
     automatic = "session" in settings
     wayland = isinstance(screen, WaylandScreen)
     clipboard = DesktopClipboard(settings, wayland)
+    encoder = FrameEncoder()
     next_check = 0
 
     def check():
@@ -534,20 +605,24 @@ def run_screen(screen, settings):
     check()
     send({"type": "desktop-ready", "backend": settings.get("backend", "x11"),
           "sources": screen.extensions(), "cursor": screen.cursor_available, "control": screen.can_control,
-          "clipboard": clipboard.read is not None})
+          "clipboard": clipboard.read is not None, "tileSize": TILE_SIZE})
     for message in screen_messages(check):
         kind = message["type"]
         if kind == "desktop-list":
             send({"type": "desktop-sources", "sources": screen.extensions()})
         elif kind == "desktop-select":
             screen.select(message.get("source"))
-            send({"type": "desktop-selected", "source": message["source"]})
+            encoder.reset()
+            selected = {"type": "desktop-selected", "source": message["source"]}
+            if type(message.get("selection")) is int:
+                selected["selection"] = message["selection"]
+            send(selected)
         elif kind == "desktop-frame":
             width, quality = message.get("width"), message.get("quality")
             if type(width) is not int or not 360 <= width <= 2560 or type(quality) is not int or not 30 <= quality <= 90:
                 raise ScreenError("Invalid desktop frame parameters.")
             try:
-                frame = screen.image(width, quality)
+                metadata, frame = encoder.encode(screen.capture(width), quality, message.get("base"))
             except ScreenError as problem:
                 send({"type": "desktop-unavailable", "message": str(problem)})
                 continue
@@ -558,7 +633,7 @@ def run_screen(screen, settings):
                 continue
             check()
             if frame:
-                send({"type": "desktop-frame", "bytes": len(frame)})
+                send({"type": "desktop-frame", "bytes": len(frame), **metadata})
                 packet(b"f", frame)
             else:
                 send({"type": "desktop-unchanged"})
@@ -687,7 +762,7 @@ def main(argv=None) -> None:
             join = args.join if args.join and re.fullmatch(r"\$[A-Za-z0-9_-]{1,80}", args.join) else None
             asyncio.run(guac_serve(settings, read_setting, send, packet, join))
         else:
-            screen = WaylandScreen(settings, key_name, MAX_PIXELS, MAX_FRAME) if settings.get("backend") == "wayland" else Screen(settings)
+            screen = WaylandScreen(settings, key_name, MAX_PIXELS) if settings.get("backend") == "wayland" else Screen(settings)
             run_screen(screen, settings)
     except (ScreenError, DesktopSessionError, ProviderError, WaylandError) as problem:
         send({"type": "desktop-error", "message": str(problem)})

@@ -194,7 +194,7 @@ With tray v2.7.2, sign in to TTY with the Unix account that owns the unlocked Li
 
 Automatic capture uses one active, unlocked local login for the authenticated account. Headless hosts retain SSH and file access. Existing explicit enrollments take precedence. Run `tty-desktop status` to inspect provider discovery, `tty-desktop disable` to stop sharing across updates, or `tty-desktop auto` to restore automatic discovery.
 
-TTY’s **Clipboard** menu transfers plain text in both directions while desktop control is active. Native Linux sessions use `xclip` on X11 and `wl-clipboard` on compatible Wayland compositors. For RDP and VNC, clipboard access also depends on the desktop server’s clipboard policy.
+TTY transfers plain text in both directions using keyboard shortcuts while desktop control is active. Native Linux sessions use `xclip` on X11 and `wl-clipboard` on compatible Wayland compositors. For RDP and VNC, clipboard access also depends on the desktop server’s clipboard policy.
 
 RDP and VNC use Apache Guacamole 1.6.0 through guacd listening on loopback. The default guacd port is 4822. Use `--guacd-port` for a different listener and `--port` for a different desktop server port. Docker hosts can use the same [pinned guacd image as YesMachine](https://github.com/robit-man/yesmachine/blob/main/vendor/browser-backend.json). At enrollment, TTY prompts privately for the desktop server password and saves it in the owner's mode-600 enrollment file. For a self-signed RDP server, add `--certificate /path/to/server.crt` with the host's trusted certificate. RDP defaults to Network Level Authentication.
 
@@ -211,7 +211,7 @@ docker run -d --restart unless-stopped --name tty-guacd --network host --cap-dro
 
 Sign in to SSH in TTY and choose the monitor icon in the pane header. On X11, choose **Full desktop**, a display, or an application window. **Control** enables mouse, touch, and keyboard input. Pinch to zoom. **Direct** sends touch at the finger. **Relative** drags the existing cursor and taps at its current position. The on-screen **Keyboard** button opens mobile text entry. Run `tty-desktop disable` on the host to end access.
 
-Relay sessions start with encrypted desktop traffic over TTY Relay. The host tries to start a temporary Cloudflare Quick Tunnel for the desktop channel. The signed-in SSH connection delivers a one-use Noise key to the browser. The ephemeral endpoint serves only the desktop channel, and TTY returns to Relay if the tunnel fails. Closing the desktop viewer ends its separate connection. X11 and GNOME Wayland frame resolution and JPEG quality adapt to delivery time. The RDP and VNC backends reuse Apache Guacamole, as does YesMachine. [YesMachine](https://github.com/robit-man/yesmachine)
+Relay sessions start with encrypted desktop traffic over TTY Relay. The host tries to start a temporary Cloudflare Quick Tunnel for the desktop channel. The signed-in SSH connection delivers a one-use Noise key to the browser. The ephemeral endpoint serves only the desktop channel, and TTY returns to Relay if the tunnel fails. Closing the desktop viewer ends its separate connection. X11 and GNOME Wayland adjust JPEG quality to delivery time. With a compatible viewer, small updates send only changed tiles and frames with no visual changes send no image data. Older viewers still receive full JPEGs. The RDP and VNC backends reuse Apache Guacamole, as does YesMachine. [YesMachine](https://github.com/robit-man/yesmachine)
 
 ### Files
 
