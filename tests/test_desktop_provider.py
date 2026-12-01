@@ -1,4 +1,5 @@
 import os
+import socket
 import sys
 import tempfile
 import unittest
@@ -7,12 +8,22 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from cloudflared_quick_tunnel_guac import clipboard_instruction, instruction, permitted
-from cloudflared_quick_tunnel_desktop_session import DesktopSessionError, check_session
+from cloudflared_quick_tunnel_desktop_session import DesktopSessionError, check_session, owned_session_socket
 from cloudflared_quick_tunnel_wayland import WaylandError, WaylandScreen
 from cloudflared_quick_tunnel_screen import ScreenError, disabled_file, read_setting, resolve_setting, save_setting, setting_file
 
 
 class DesktopProviderTests(unittest.TestCase):
+    def test_wayland_socket_can_be_group_writable_inside_the_runtime_directory(self):
+        with tempfile.TemporaryDirectory() as directory, socket.socket(socket.AF_UNIX) as listener:
+            path = Path(directory) / "wayland-0"
+            listener.bind(str(path))
+            path.chmod(0o775)
+            self.assertTrue(owned_session_socket(path))
+            link = path.with_name("wayland-1")
+            link.symlink_to(path)
+            self.assertFalse(owned_session_socket(link))
+
     def test_wayland_lists_active_displays_and_switches_capture(self):
         screen = WaylandScreen.__new__(WaylandScreen)
         screen.GLib = type("GLib", (), {"Error": RuntimeError})

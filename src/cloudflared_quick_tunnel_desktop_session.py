@@ -57,6 +57,14 @@ def owned_path(path, predicate):
         return False
 
 
+def owned_session_socket(path):
+    try:
+        info = path.lstat()
+        return stat.S_ISSOCK(info.st_mode) and info.st_uid == os.geteuid()
+    except OSError:
+        return False
+
+
 def discover():
     if not hasattr(os, "geteuid") or not Path("/run/systemd/seats").is_dir():
         raise DesktopSessionError("No automatic desktop provider is available on this host.")
@@ -91,7 +99,8 @@ def discover():
     if properties["Type"] == "wayland":
         if not has_bus:
             raise DesktopSessionError("The Wayland session bus is unavailable.")
-        sockets = [path.name for path in runtime.glob("wayland-*") if owned_path(path, stat.S_ISSOCK)]
+        # Mutter can make its socket group-writable inside the private runtime directory.
+        sockets = [path.name for path in runtime.glob("wayland-*") if owned_session_socket(path)]
         settings = {"backend": "wayland", "session": session, "runtime": str(runtime)}
         if len(sockets) == 1:
             settings["wayland_display"] = sockets[0]
