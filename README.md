@@ -89,8 +89,8 @@ Upgrading ends active tunnels and browser sessions.
 ## Update a Linux setup.sh installation
 
 The tray checks this repository’s GitHub `main` branch at startup and every 30
-minutes. When the automatic updater is active, the tray shows whether an
-update is pending or waiting for your browser terminal to disconnect. When
+minutes. When the automatic updater is active, the tray shows when an
+update is pending. When
 automatic updates are off, **Install update** starts a manual installation and
 may ask for administrator authorization. The system update service downloads
 the exact GitHub commit, installs any missing QR dependencies, and restarts
@@ -105,11 +105,11 @@ upgrade. See update errors with
 
 ### Automatic updates
 
-A system timer checks GitHub 3 minutes after boot and every 5 minutes after
-that. When `main` has a new commit, it installs the update, unless a browser
-terminal is attached. Installing restarts the broker, which would end those
-terminals, so the timer waits and tries again on the next check. qtty sessions
-keep running through an update. The broker resumes a running Relay terminal
+A system timer checks GitHub 3 minutes after activation and every 5 minutes
+after that. It installs new updates while terminals are connected. The broker
+restarts briefly and qtty sessions keep running. Open TTY and wssh clients
+reauthenticate to the same SSH host key and rejoin their qtty sessions using
+the credentials held in memory for the connection. The broker resumes a running Relay terminal
 with its existing key if **Restart Relay terminal after updates** is on. The
 source updater also restores running Quick Tunnels in their previous mode and port.
 

@@ -1,5 +1,5 @@
 [Unit]
-Description=Install Cloudflare Quick Tunnel Tray updates while no browser terminal is attached
+Description=Install Cloudflare Quick Tunnel Tray updates and restore tunnels
 Wants=network-online.target
 After=network-online.target
 

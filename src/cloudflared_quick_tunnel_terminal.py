@@ -132,10 +132,15 @@ async def stop_ssh(pid: int, fd: int) -> None:
 async def wait_for_fd(fd: int, *, writable: bool = False) -> None:
     loop = asyncio.get_running_loop()
     ready = loop.create_future()
+
+    def complete():
+        if not ready.done():
+            ready.set_result(None)
+
     if writable:
-        loop.add_writer(fd, ready.set_result, None)
+        loop.add_writer(fd, complete)
     else:
-        loop.add_reader(fd, ready.set_result, None)
+        loop.add_reader(fd, complete)
     try:
         await ready
     finally:

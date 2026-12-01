@@ -275,8 +275,6 @@ class TunnelIndicator:
         elif self.available_revision:
             if not self.automatic_updates:
                 label = f"Install update ({self.available_revision[:8]})…"
-            elif any(item.get("attached", True) for item in self.browser_sessions or []):
-                label = "Automatic update waiting for terminal to disconnect"
             else:
                 label = "Automatic update pending"
         else:

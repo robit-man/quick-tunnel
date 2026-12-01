@@ -292,6 +292,10 @@ def askpass_path() -> str | None:
     return str(helper) if os.access(helper, os.X_OK) else None
 
 
+class PasswordUnavailable(ProtocolError):
+    pass
+
+
 async def authenticate_password(websocket, user, host_key, helper, launch):
     pinned, algorithm, fingerprint = host_key
     token = secrets.token_bytes(32)
@@ -331,9 +335,12 @@ async def authenticate_password(websocket, user, host_key, helper, launch):
             ]
             session, ready = launch(options, env)
             # OpenSSH requests a password only after verifying the pinned host key.
-            await asyncio.wait_for(wait_for_ssh(
-                prompt.done, "The host did not accept password authentication.",
-            ), 12)
+            try:
+                await asyncio.wait_for(wait_for_ssh(
+                    prompt.done, "The host did not accept password authentication.",
+                ), 12)
+            except (ProtocolError, asyncio.TimeoutError) as error:
+                raise PasswordUnavailable("ssh_auth", str(error) or "SSH password authentication timed out.") from None
             challenge = secrets.token_urlsafe(24)
             await websocket.send(json.dumps({
                 "type": "ssh-password", "challenge": challenge, "hostKey": fingerprint,
@@ -427,18 +434,24 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
         user, cols, rows = login_parameters(hello)
         remote = remote_command(hello)
         resumable = hello.get("resume") is True
-        if hello.get("auth") == "password":
+        auth = hello.get("auth")
+        if auth == "password" or (auth == "password-if-available" and password_target and not identity):
             if not password_target:
                 raise ProtocolError("ssh_auth", "This tray cannot verify an SSH host key for quick reconnect.")
             expected = hello.get("hostKey")
             if expected is not None and expected != password_target[2]:
                 raise ProtocolError("ssh_host", "The SSH host key changed. Verify the host before saving a new login.")
-            session, ready = await authenticate_password(
-                websocket, user, password_target, helper,
-                lambda options, env: launch(user, cols, rows, remote, resumable, None, options, env),
-            )
-        else:
-            session, ready = launch(user, cols, rows, remote, resumable, None)
+            try:
+                session, ready = await authenticate_password(
+                    websocket, user, password_target, helper,
+                    lambda options, env: launch(user, cols, rows, remote, resumable, None, options, env),
+                )
+            except PasswordUnavailable:
+                if auth == "password":
+                    raise
+            else:
+                return session, session.claim(websocket, 0), ready
+        session, ready = launch(user, cols, rows, remote, resumable, None)
         return session, session.claim(websocket, 0), ready
 
     async def fork_session(websocket: SecureSocket, request: dict):

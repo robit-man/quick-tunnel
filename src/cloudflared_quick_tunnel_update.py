@@ -193,14 +193,6 @@ def restore_command(slot: dict, ctl=CTL) -> list[str] | None:
     return [runuser, "-u", user, "--", ctl, "start", *target]
 
 
-def have_attached_sessions(label, slots):
-    busy = sorted({slot.get("owner_user", "?") for slot in slots
-                   if any(item.get("attached", True) for item in slot.get("browser_sessions") or [])})
-    if busy:
-        print(f"Update {label} is waiting: a browser terminal is attached for {', '.join(busy)}.", flush=True)
-    return bool(busy)
-
-
 def restore_tunnels(slots, ctl=CTL):
     for slot in slots:
         command = restore_command(slot, ctl)
@@ -212,20 +204,12 @@ def restore_tunnels(slots, ctl=CTL):
         print(f"Tunnel for {command[2]} {state}.", flush=True)
 
 
-def install_when_idle() -> None:
-    """Install the latest revision unless a browser terminal is in use.
-
-    Run by the automatic update timer. Installing restarts the broker, which
-    ends tunnels and attached browser terminals, so a busy machine is left
-    alone until the next check. Tunnels that were running come back in the
-    same mode afterwards. The broker decides whether to resume each Relay terminal.
-    """
+def install_automatically() -> None:
+    """Update the broker and restore its tunnels. qtty retains the shells."""
     revision = latest_revision()
     if revision == installed_revision():
         return
     slots = tunnel_slots()
-    if have_attached_sessions(revision[:8], slots):
-        return
     install_latest()
     restore_tunnels(slots)
 
@@ -279,15 +263,13 @@ def available_package():
     return status[1], arch, (version, name, size, digest)
 
 
-def install_package_when_idle():
+def install_package_automatically():
     if os.geteuid() != 0:
         raise PermissionError("Installation requires administrator authorization")
     _, arch, release = available_package()
     if release is None:
         return
     version, name, size, digest = release
-    if have_attached_sessions(version, tunnel_slots(strict=True)):
-        return
     with tempfile.TemporaryDirectory(prefix="tty-package-", dir="/var/tmp") as directory:
         package = Path(directory) / name
         fetch_package(version, package, size, digest)
@@ -298,8 +280,6 @@ def install_package_when_idle():
         if fields != [DEB_PACKAGE, version, arch]:
             raise ValueError("Downloaded Debian package metadata does not match the release.")
         slots = tunnel_slots(strict=True)
-        if have_attached_sessions(version, slots):
-            return
         print(f"Installing Cloudflare Quick Tunnel package {version}.", flush=True)
         os.chmod(directory, 0o755)
         subprocess.run(["/usr/bin/apt-get", "install", "-y", str(package)], check=True,
@@ -314,8 +294,8 @@ def main() -> int:
     mode.add_argument("--check-package", action="store_true", help="check the latest stable Debian release")
     mode.add_argument("--install", action="store_true", help="install the latest revision as root")
     mode.add_argument("--auto", action="store_true",
-                      help="install the latest revision as root when no browser terminal is attached")
-    mode.add_argument("--auto-package", action="store_true", help="install the latest Debian release while idle")
+                      help="install the latest revision as root and restore tunnels")
+    mode.add_argument("--auto-package", action="store_true", help="install the latest Debian release and restore tunnels")
     args = parser.parse_args()
     try:
         if args.check:
@@ -324,9 +304,9 @@ def main() -> int:
             installed, _, release = available_package()
             print(json.dumps({"installed": installed, "latest": release[0] if release else installed}))
         elif args.auto:
-            install_when_idle()
+            install_automatically()
         elif args.auto_package:
-            install_package_when_idle()
+            install_package_automatically()
         else:
             install_latest()
     except (OSError, ValueError, tarfile.TarError, subprocess.SubprocessError) as exc:

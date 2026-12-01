@@ -23,9 +23,16 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.5
+      - name: Install pinned Bun
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          case "$ARCH" in
+            amd64) bun_arch=x64 ;;
+            arm64) bun_arch=aarch64 ;;
+          esac
+          npm install --ignore-scripts --no-audit --no-fund --prefix "$RUNNER_TEMP/wssh-bun" "@oven/bun-linux-$bun_arch@1.4.5"
+          echo "$RUNNER_TEMP/wssh-bun/node_modules/@oven/bun-linux-$bun_arch/bin" >> "$GITHUB_PATH"
       - name: Build Debian package
         env:
           GH_TOKEN: ${{ github.token }}

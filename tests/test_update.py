@@ -116,7 +116,7 @@ class AutomaticUpdateTests(unittest.TestCase):
             patch("builtins.print"),
         ):
             run.return_value.returncode = 0
-            update.install_when_idle()
+            update.install_automatically()
         return install, run
 
     def test_current_revision_does_nothing(self) -> None:
@@ -124,11 +124,11 @@ class AutomaticUpdateTests(unittest.TestCase):
         install.assert_not_called()
         run.assert_not_called()
 
-    def test_attached_browser_terminal_defers_the_update(self) -> None:
+    def test_attached_browser_terminal_does_not_defer_the_update(self) -> None:
         busy = slot("roko", sessions=[{"id": "a" * 32, "attached": True}])
         install, run = self.run_auto([busy, slot("other")])
-        install.assert_not_called()
-        run.assert_not_called()
+        install.assert_called_once_with()
+        self.assertEqual(run.call_count, 2)
 
     def test_detached_sessions_do_not_block_and_tunnels_come_back(self) -> None:
         detached = slot("roko", sessions=[{"id": "a" * 32, "attached": False}])
@@ -184,19 +184,23 @@ class PackageUpdateTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "published size"):
                 update.fetch_package("2.8.1", target, len(content), digest)
 
-    def test_dpkg_upgrade_rechecks_for_a_terminal_attached_during_download(self) -> None:
+    def test_dpkg_upgrade_installs_with_an_attached_terminal(self) -> None:
         busy = slot("shuttle", sessions=[{"attached": True}])
         with (
             patch.object(update.os, "geteuid", return_value=0),
             patch.object(update, "latest_package", return_value=("2.8.1", "test.deb", 512, "d" * 64)),
             patch.object(update, "fetch_package") as fetch,
-            patch.object(update, "tunnel_slots", side_effect=[[], [busy]]) as slots,
+            patch.object(update, "tunnel_slots", return_value=[busy]) as slots,
             patch.object(update.subprocess, "check_output",
                          side_effect=["installed\t2.5.0", "amd64", "cloudflared-quick-tunnel-tray\t2.8.1\tamd64"]),
             patch.object(update.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run,
             patch("builtins.print"),
         ):
-            update.install_package_when_idle()
+            update.install_package_automatically()
         fetch.assert_called_once()
-        self.assertEqual(slots.call_count, 2)
-        run.assert_called_once_with(["/usr/bin/dpkg", "--compare-versions", "2.8.1", "gt", "2.5.0"], check=False)
+        slots.assert_called_once_with(strict=True)
+        self.assertEqual(run.call_args_list[0].args[0],
+                         ["/usr/bin/dpkg", "--compare-versions", "2.8.1", "gt", "2.5.0"])
+        self.assertEqual(run.call_args_list[1].args[0][:3], ["/usr/bin/apt-get", "install", "-y"])
+        self.assertEqual(run.call_args_list[2].args[0][-4:],
+                         ["--", "/usr/bin/cloudflared-quick-tunnelctl", "start", "--browser"])

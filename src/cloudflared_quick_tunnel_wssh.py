@@ -279,38 +279,68 @@ async def serve_uploads(path: Path, psk, address, ready, location):
 async def login(user: str, psk: bytes, address: str | None, expected: str | None, upload_socket: Path | None) -> None:
     token = base64.urlsafe_b64encode(psk).decode("ascii").rstrip("=")
     address = address or await asyncio.to_thread(resolve, token)
-    async with relay_connection(psk, address) as terminal:
-        with open("/dev/tty", "rb", buffering=0) as device:
-            fd = device.fileno()
-            hello = {"type": "hello", "v": 1, "auth": "password", "user": user, **terminal_size(fd)}
-            if upload_socket:
-                hello["resume"] = True
-            if expected:
-                hello["hostKey"] = expected
-            await terminal.send(json.dumps(hello))
-            prompt = control(await asyncio.wait_for(terminal.recv(), 15))
-            host_key, challenge = prompt.get("hostKey"), prompt.get("challenge")
-            if (prompt.get("type") != "ssh-password" or not isinstance(host_key, str)
-                    or not FINGERPRINT.fullmatch(host_key) or not isinstance(challenge, str)):
-                raise ValueError("The remote machine did not offer an SSH password login.")
-            if expected and host_key != expected:
-                raise ValueError("The remote SSH fingerprint does not match.")
-            password = getpass.getpass(f"{user} SSH password ({host_key}): ")
-            await terminal.send(json.dumps({"type": "ssh-password", "challenge": challenge, "password": password}))
-            del password
-            ready = control(await asyncio.wait_for(terminal.recv(), 15))
-            if ready.get("type") != "ready" or ready.get("auth") != "password" or ready.get("hostKey") != host_key:
-                raise ValueError("The remote terminal did not confirm SSH authentication.")
-            if upload_socket and ready.get("files") and ready.get("session") and ready.get("resume"):
-                location = TerminalLocation()
-                listener = await serve_uploads(upload_socket, psk, address, ready, location)
-                try:
-                    async with listener:
-                        await forward(terminal, fd, location)
-                finally:
-                    upload_socket.unlink(missing_ok=True)
-            else:
-                await forward(terminal, fd)
+    password = None
+    location = TerminalLocation()
+    reconnect_deadline = None
+    verified = False
+    loop = asyncio.get_running_loop()
+    with open("/dev/tty", "rb", buffering=0) as device:
+        while True:
+            try:
+                async with relay_connection(psk, address) as terminal:
+                    fd = device.fileno()
+                    ready, password, expected = await authenticate(terminal, user, fd, expected, password,
+                                                                    location.qtty, bool(upload_socket))
+                    verified = True
+                    reconnect_deadline = None
+                    await attach_terminal(terminal, fd, psk, address, ready, location, upload_socket)
+                    return
+            except (WebSocketException, OSError, TimeoutError):
+                if not verified:
+                    raise
+                if reconnect_deadline is None:
+                    reconnect_deadline = loop.time() + 180
+                    print("\r\nwssh: Reconnecting to the host…", file=sys.stderr)
+                if loop.time() >= reconnect_deadline:
+                    raise
+                await asyncio.sleep(2)
+
+
+async def authenticate(terminal, user, fd, expected, password, name, resumable):
+    hello = {"type": "hello", "v": 1, "auth": "password", "user": user, **terminal_size(fd)}
+    if resumable:
+        hello["resume"] = True
+    if expected:
+        hello["hostKey"] = expected
+    if name:
+        hello["attach"] = name
+    await terminal.send(json.dumps(hello))
+    prompt = control(await asyncio.wait_for(terminal.recv(), 15))
+    host_key, challenge = prompt.get("hostKey"), prompt.get("challenge")
+    if (prompt.get("type") != "ssh-password" or not isinstance(host_key, str)
+            or not FINGERPRINT.fullmatch(host_key) or not isinstance(challenge, str)):
+        raise ValueError("The remote machine did not offer an SSH password login.")
+    if expected and host_key != expected:
+        raise ValueError("The remote SSH fingerprint does not match.")
+    if password is None:
+        password = getpass.getpass(f"{user} SSH password ({host_key}): ")
+    await terminal.send(json.dumps({"type": "ssh-password", "challenge": challenge, "password": password}))
+    ready = control(await asyncio.wait_for(terminal.recv(), 15))
+    if ready.get("type") != "ready" or ready.get("auth") != "password" or ready.get("hostKey") != host_key:
+        raise ValueError("The remote terminal did not confirm SSH authentication.")
+    return ready, password, host_key
+
+
+async def attach_terminal(terminal, fd, psk, address, ready, location, upload_socket):
+    if upload_socket and ready.get("files") and ready.get("session") and ready.get("resume"):
+        listener = await serve_uploads(upload_socket, psk, address, ready, location)
+        try:
+            async with listener:
+                await forward(terminal, fd, location)
+        finally:
+            upload_socket.unlink(missing_ok=True)
+    else:
+        await forward(terminal, fd, location)
 
 
 def main() -> int:
