@@ -26,14 +26,19 @@ from gi.repository import AyatanaAppIndicator3 as AppIndicator  # noqa: E402
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Notify  # noqa: E402
 
 # Installed helpers live beside the gateway under the same installation prefix.
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "libexec"))
+PREFIX = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PREFIX / "libexec"))
 from cloudflared_quick_tunnel_qr import relay_qr_png  # noqa: E402
 
 
 SOCKET_PATH = Path("/run/cloudflared-quick-tunnel/control.sock")
 APP_ID = "cloudflared-quick-tunnel-indicator"
-UPDATE_HELPER = "/usr/local/libexec/cloudflared-quick-tunnel-update"
-UPDATE_UNIT = "cloudflared-quick-tunnel-update.service"
+UPDATE_HELPER = PREFIX / "libexec/cloudflared-quick-tunnel-update"
+PACKAGE_INSTALL = PREFIX == Path("/usr")
+AUTO_UPDATE_TIMER = "cloudflared-quick-tunnel-auto-update.timer"
+UPDATE_UNIT = (
+    "cloudflared-quick-tunnel-auto-update.service" if PACKAGE_INSTALL else "cloudflared-quick-tunnel-update.service"
+)
 SYSTEMCTL = "/usr/bin/systemctl"
 
 
@@ -70,13 +75,18 @@ def service_request(payload: dict[str, Any], timeout: float = 50.0) -> dict[str,
 
 def check_update() -> str | None:
     result = subprocess.run(
-        ["/usr/bin/python3", "-I", UPDATE_HELPER, "--check"],
+        ["/usr/bin/python3", "-I", UPDATE_HELPER, "--check-package" if PACKAGE_INSTALL else "--check"],
         capture_output=True, text=True, timeout=20,
     )
     if result.returncode:
         raise RuntimeError("Couldn’t check GitHub for an update. Try again later.")
     revisions = json.loads(result.stdout)
     return revisions["latest"] if revisions["latest"] != revisions["installed"] else None
+
+
+def automatic_updates_active() -> bool:
+    return subprocess.run([SYSTEMCTL, "is-active", "--quiet", AUTO_UPDATE_TIMER],
+                          capture_output=True, timeout=5).returncode == 0
 
 
 def apply_update() -> None:
@@ -132,6 +142,7 @@ class TunnelIndicator:
         self.pending_session_end: str | None = None
         self.tunnel_icon = ("network-offline-symbolic", "Quick Tunnel stopped")
         self.available_revision: str | None = None
+        self.automatic_updates = False
         self.checking_update = False
         self.installing_update = False
         self.syncing_relay_settings = False
@@ -262,7 +273,12 @@ class TunnelIndicator:
         elif self.checking_update:
             label = "Checking for updates…"
         elif self.available_revision:
-            label = f"Install update ({self.available_revision[:8]})…"
+            if not self.automatic_updates:
+                label = f"Install update ({self.available_revision[:8]})…"
+            elif any(item.get("attached", True) for item in self.browser_sessions or []):
+                label = "Automatic update waiting for terminal to disconnect"
+            else:
+                label = "Automatic update pending"
         else:
             label = "Check for updates"
         self.update_item.set_label(label)
@@ -276,17 +292,20 @@ class TunnelIndicator:
         self.update_menu_label()
 
         def worker() -> None:
+            automatic = self.automatic_updates
             try:
+                automatic = automatic_updates_active()
                 revision = check_update()
-                GLib.idle_add(self.update_checked, revision, None, manual)
+                GLib.idle_add(self.update_checked, revision, None, manual, automatic)
             except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
-                GLib.idle_add(self.update_checked, None, str(exc), manual)
+                GLib.idle_add(self.update_checked, None, str(exc), manual, automatic)
 
         threading.Thread(target=worker, name="check-update", daemon=True).start()
         return True
 
-    def update_checked(self, revision: str | None, error: str | None, manual: bool) -> bool:
+    def update_checked(self, revision: str | None, error: str | None, manual: bool, automatic: bool) -> bool:
         self.checking_update = False
+        self.automatic_updates = automatic
         if not error:
             self.available_revision = revision
         self.update_menu_label()
@@ -300,7 +319,7 @@ class TunnelIndicator:
     def select_update(self, _item: Gtk.MenuItem) -> None:
         if self.installing_update or self.checking_update:
             return
-        if not self.available_revision:
+        if not self.available_revision or self.automatic_updates:
             self.check_for_updates(manual=True)
             return
         self.installing_update = True
@@ -317,11 +336,11 @@ class TunnelIndicator:
 
     def update_finished(self, error: str | None) -> bool:
         self.installing_update = False
-        if not error:
-            self.available_revision = None
         self.update_menu_label()
         if error:
             self.notify("Quick Tunnel update", error, "dialog-error-symbolic")
+        else:
+            self.check_for_updates()
         return False
 
     def set_busy(self, message: str) -> None:
@@ -425,6 +444,7 @@ class TunnelIndicator:
         if sessions == self.browser_sessions:
             return
         self.browser_sessions = sessions
+        self.update_menu_label()
         self.sessions_item.set_label(f"Browser sessions ({len(sessions)})")
         menu = Gtk.Menu()
         if not sessions:

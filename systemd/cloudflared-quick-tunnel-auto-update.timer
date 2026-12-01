@@ -2,7 +2,7 @@
 Description=Check GitHub for Cloudflare Quick Tunnel Tray updates every 5 minutes
 
 [Timer]
-OnBootSec=3min
+OnActiveSec=3min
 OnUnitInactiveSec=5min
 RandomizedDelaySec=30s
 

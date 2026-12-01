@@ -34,7 +34,11 @@ if [ "${1:-}" = configure ]; then
         deb-systemd-helper update-state "$broker" >/dev/null
     fi
     deb-systemd-helper --user enable "$tray" >/dev/null
-    deb-systemd-helper update-state "$timer" >/dev/null
+    if deb-systemd-helper was-enabled "$timer"; then
+        deb-systemd-helper enable "$timer" >/dev/null
+    else
+        deb-systemd-helper update-state "$timer" >/dev/null
+    fi
     if [ -d /run/systemd/system ]; then
         if [ -n "${2:-}" ]; then
             /usr/bin/python3 -I /usr/libexec/cloudflared_quick_tunnel_relay_settings.py
@@ -44,6 +48,9 @@ if [ "${1:-}" = configure ]; then
             deb-systemd-invoke try-restart "$broker"
         else
             deb-systemd-invoke start "$broker"
+            if systemctl is-enabled --quiet "$timer"; then
+                deb-systemd-invoke start "$timer" || :
+            fi
         fi
         deb-systemd-invoke --user daemon-reload
         if [ -n "${2:-}" ]; then

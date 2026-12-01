@@ -136,6 +136,16 @@ class AutomaticUpdateTests(unittest.TestCase):
 
 
 class PackageUpdateTests(unittest.TestCase):
+    def test_package_status_reports_only_a_newer_installable_release(self) -> None:
+        release = ("2.9.4", "quick-tunnel-tray-linux-amd64.deb", 512, "d" * 64)
+        for installed, expected in (("2.9.2", release), ("2.9.4", None), ("2.9.5", None)):
+            with (
+                self.subTest(installed=installed),
+                patch.object(update, "latest_package", return_value=release),
+                patch.object(update.subprocess, "check_output", side_effect=[f"installed\t{installed}", "amd64"]),
+            ):
+                self.assertEqual(update.available_package(), (installed, "amd64", expected))
+
     def test_release_requires_a_digest_for_the_requested_architecture(self) -> None:
         release = {
             "tag_name": "v2.8.1",

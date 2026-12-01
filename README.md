@@ -89,11 +89,12 @@ Upgrading ends active tunnels and browser sessions.
 ## Update a Linux setup.sh installation
 
 The tray checks this repository’s GitHub `main` branch at startup and every 30
-minutes. It shows an update icon when the GitHub commit differs from the
-installed revision. Open the tray and select **Install update**. The desktop
-may request administrator authorization through Polkit. The system update
-service downloads the exact GitHub commit, installs any missing QR dependencies,
-and restarts the broker and tray.
+minutes. When the automatic updater is active, the tray shows whether an
+update is pending or waiting for your browser terminal to disconnect. When
+automatic updates are off, **Install update** starts a manual installation and
+may ask for administrator authorization. The system update service downloads
+the exact GitHub commit, installs any missing QR dependencies, and restarts
+the broker and tray.
 
 Select **Check for updates** for an immediate check. Installations from before
 this feature need one upgrade using the setup command above. If your desktop
@@ -112,7 +113,9 @@ keep running through an update. The broker resumes a running Relay terminal
 with its existing key if **Restart Relay terminal after updates** is on. The
 source updater also restores running Quick Tunnels in their previous mode and port.
 
-The timer is enabled on a first install, and later installs keep your choice.
+The timer is enabled on first install for both setup.sh and Debian packages.
+Debian packages check the latest stable release for the installed architecture.
+Later installs keep your choice.
 Turn it off or back on with:
 
 ```bash

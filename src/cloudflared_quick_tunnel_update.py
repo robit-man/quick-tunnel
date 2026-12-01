@@ -233,9 +233,7 @@ def fetch_package(version, target, size, digest):
         raise ValueError("The Debian package failed SHA-256 verification.")
 
 
-def install_package_when_idle():
-    if os.geteuid() != 0:
-        raise PermissionError("Installation requires administrator authorization")
+def available_package():
     status = subprocess.check_output(
         ["/usr/bin/dpkg-query", "-W", "-f=${db:Status-Status}\t${Version}", DEB_PACKAGE], text=True
     ).strip().split("\t")
@@ -247,8 +245,18 @@ def install_package_when_idle():
     version, name, size, digest = latest_package(arch)
     newer = subprocess.run(["/usr/bin/dpkg", "--compare-versions", version, "gt", status[1]], check=False)
     if newer.returncode == 1:
-        return
+        return status[1], arch, None
     newer.check_returncode()
+    return status[1], arch, (version, name, size, digest)
+
+
+def install_package_when_idle():
+    if os.geteuid() != 0:
+        raise PermissionError("Installation requires administrator authorization")
+    _, arch, release = available_package()
+    if release is None:
+        return
+    version, name, size, digest = release
     if have_attached_sessions(version, tunnel_slots(strict=True)):
         return
     with tempfile.TemporaryDirectory(prefix="tty-package-", dir="/var/tmp") as directory:
@@ -274,6 +282,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--check", action="store_true", help="check the public GitHub main branch")
+    mode.add_argument("--check-package", action="store_true", help="check the latest stable Debian release")
     mode.add_argument("--install", action="store_true", help="install the latest revision as root")
     mode.add_argument("--auto", action="store_true",
                       help="install the latest revision as root when no browser terminal is attached")
@@ -282,6 +291,9 @@ def main() -> int:
     try:
         if args.check:
             print(json.dumps({"installed": installed_revision(), "latest": latest_revision()}))
+        elif args.check_package:
+            installed, _, release = available_package()
+            print(json.dumps({"installed": installed, "latest": release[0] if release else installed}))
         elif args.auto:
             install_when_idle()
         elif args.auto_package:
