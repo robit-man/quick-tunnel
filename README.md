@@ -112,6 +112,8 @@ reauthenticate to the same SSH host key and rejoin their qtty sessions using
 the credentials held in memory for the connection. The broker resumes a running Relay terminal
 with its existing key if **Restart Relay terminal after updates** is on. The
 source updater also restores running Quick Tunnels in their previous mode and port.
+Existing tmux and GNU Screen sessions remain available in the picker. An
+interrupted file transfer can be started again after reconnecting.
 
 The timer is enabled on first install for both setup.sh and Debian packages.
 Debian packages check the latest stable release for the installed architecture.
