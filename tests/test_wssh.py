@@ -1,6 +1,11 @@
+import os
+import pty
+import select
+import subprocess
 import sys
 import unittest
 from contextlib import asynccontextmanager
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import cloudflared_quick_tunnel_wssh as wssh
@@ -32,6 +37,50 @@ class WsshArgumentsTests(unittest.TestCase):
             self.assertEqual(wssh.main(), 0)
         username.assert_called_once_with()
         login.assert_awaited_once_with("dev", bytes.fromhex(self.key), None, None, None)
+
+
+class WsshForwardingTests(unittest.TestCase):
+    def test_remote_output_arrives_without_a_second_keystroke(self):
+        script = """
+import asyncio
+from cloudflared_quick_tunnel_wssh import forward
+
+class Remote:
+    def __init__(self):
+        self.enter = asyncio.Event()
+
+    async def send(self, data):
+        if data == b"\\r":
+            self.enter.set()
+
+    async def __aiter__(self):
+        print("ready", flush=True)
+        await self.enter.wait()
+        await asyncio.sleep(.05)
+        yield b"delayed remote output\\n"
+        yield '{"type":"closed"}'
+
+asyncio.run(forward(Remote(), 0))
+"""
+        master, slave = pty.openpty()
+        try:
+            with subprocess.Popen(
+                [sys.executable, "-c", script], stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env={**os.environ, "PYTHONPATH": str(Path(wssh.__file__).parent)}
+            ) as client:
+                try:
+                    self.assertTrue(select.select([client.stdout], [], [], 5)[0], "wssh did not start")
+                    self.assertEqual(client.stdout.readline(), b"ready\n")
+                    os.write(master, b"\r")
+                    output, errors = client.communicate(timeout=3)
+                    self.assertEqual(client.returncode, 0, errors.decode())
+                    self.assertEqual(output, b"delayed remote output\n")
+                finally:
+                    if client.poll() is None:
+                        client.kill()
+        finally:
+            os.close(master)
+            os.close(slave)
 
 
 class WsshReconnectTests(unittest.IsolatedAsyncioTestCase):

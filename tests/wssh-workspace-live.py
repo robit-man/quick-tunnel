@@ -18,6 +18,7 @@ CONNECTOR = """
 import json
 import socket
 import sys
+import time
 from pathlib import Path
 
 address = Path(sys.argv[sys.argv.index("--upload-socket") + 1])
@@ -25,6 +26,12 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
     server.bind(str(address))
     server.listen()
     print("SECOND-PANE-READY" if address.name == "2" else "FIRST-PANE-READY", flush=True)
+    if address.name == "1":
+        assert sys.stdin.readline().strip() == "stream"
+        time.sleep(.4)
+        print("DELAYED-OUTPUT", end="", flush=True)
+        time.sleep(.4)
+        print("\\nNEXT-OUTPUT", flush=True)
     with server.accept()[0] as client:
         path = json.loads(client.makefile().readline())
         assert path == "/tmp/workspace-upload.txt"
@@ -58,7 +65,9 @@ def main(binary):
             os.execve(binary, [binary, str(connector), "fixture"], {**os.environ, "TERM": "xterm-256color"})
         try:
             expect(fd, rb"FIRST-PANE-READY")
-            time.sleep(.4)
+            os.write(fd, b"stream\r")
+            expect(fd, rb"DELAYED-OUTPUT")
+            expect(fd, rb"NEXT-OUTPUT")
             os.write(fd, b"\x1bOR")
             expect(fd, rb"SECOND-PANE-READY")
             os.write(fd, b"\x1b[15~")
@@ -77,7 +86,7 @@ def main(binary):
             else:
                 raise AssertionError("The workspace did not close")
             assert os.waitstatus_to_exitcode(status) == 0
-            print("PASS compiled OpenTUI split and outlined only pane 2, then routed the pasted path to its upload socket.")
+            print("PASS compiled OpenTUI rendered delayed output without keyboard activity and routed upload to the outlined split.")
         finally:
             os.close(fd)
             try:

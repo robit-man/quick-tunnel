@@ -143,7 +143,11 @@ async def forward(terminal: SecureSocket, fd: int, location: TerminalLocation | 
         while True:
             await readable.wait()
             readable.clear()
-            data = os.read(fd, 16384)
+            try:
+                data = os.read(fd, 16384)
+            except BlockingIOError:
+                # A queued readiness callback can arrive after the PTY was drained.
+                continue
             if not data:
                 return
             await terminal.send(data)
@@ -165,9 +169,11 @@ async def forward(terminal: SecureSocket, fd: int, location: TerminalLocation | 
                 return
 
     settings = termios.tcgetattr(fd)
+    blocking = os.get_blocking(fd)
     tasks = []
     try:
         tty.setraw(fd)
+        os.set_blocking(fd, False)
         loop.add_reader(fd, readable.set)
         loop.add_signal_handler(signal.SIGWINCH, resized.set)
         loop.add_signal_handler(signal.SIGTERM, stopped.set)
@@ -180,6 +186,7 @@ async def forward(terminal: SecureSocket, fd: int, location: TerminalLocation | 
         loop.remove_reader(fd)
         loop.remove_signal_handler(signal.SIGWINCH)
         loop.remove_signal_handler(signal.SIGTERM)
+        os.set_blocking(fd, blocking)
         termios.tcsetattr(fd, termios.TCSADRAIN, settings)
         for task in tasks:
             task.cancel()
