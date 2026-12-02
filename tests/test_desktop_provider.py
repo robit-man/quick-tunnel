@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from cloudflared_quick_tunnel_audio import MIC_BYTES, microphone_sample
 from cloudflared_quick_tunnel_guac import clipboard_instruction, connect, instruction, permitted
+from cloudflared_quick_tunnel_guac import serve as serve_guacamole
 from cloudflared_quick_tunnel_desktop_session import DesktopSessionError, check_session, owned_session_socket
 from cloudflared_quick_tunnel_wayland import WaylandError, WaylandScreen
 from cloudflared_quick_tunnel_screen import ScreenError, disabled_file, read_setting, resolve_setting, save_setting, setting_file
@@ -126,6 +127,26 @@ class DesktopProviderTests(unittest.TestCase):
 
 
 class GuacamoleAudioTests(unittest.IsolatedAsyncioTestCase):
+    async def test_typing_key_is_pressed_and_released_in_one_write(self):
+        reader = asyncio.StreamReader()
+        writer = Mock(drain=AsyncMock())
+        writer.is_closing.return_value = False
+        settings = {"backend": "rdp"}
+
+        async def browser_pipe(factory, stdin):
+            protocol = factory()
+            protocol.data_received(b'{"type":"desktop-control","enabled":true}\n'
+                                   b'{"type":"desktop-guac","parts":["key","108","1"],"tap":true}\n')
+            protocol.eof_received()
+            return Mock(), protocol
+
+        with patch("cloudflared_quick_tunnel_guac.connect", return_value=(reader, writer, "$desktop")), \
+                patch.object(asyncio.get_running_loop(), "connect_read_pipe", browser_pipe):
+            await serve_guacamole(settings, lambda: settings, Mock(), Mock())
+
+        key_writes = [args[0] for args, _ in writer.write.call_args_list if b"3.key" in args[0]]
+        self.assertEqual(key_writes, [instruction("key", 108, 1) + instruction("key", 108, 0)])
+
     async def test_rdp_enables_audio_redirection_and_vnc_has_no_audio(self):
         for backend, formats, arguments in (
             ("rdp", ("audio/L16", "audio/L8"), ("false", "true")),

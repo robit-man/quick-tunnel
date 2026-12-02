@@ -237,14 +237,18 @@ async def serve(settings, read_setting, send, packet, join=None) -> None:
             elif request.get("type") == "desktop-guac":
                 parts = request.get("parts")
                 if permitted(parts, active):
-                    if parts[0] == "key":
+                    if parts[0] == "key" and parts[2] == "1" and request.get("tap") is True:
+                        writer.write(instruction(*parts) + instruction("key", parts[1], 0))
+                    elif parts[0] == "key":
                         if parts[2] == "1":
                             keys.add(parts[1])
                         else:
                             keys.discard(parts[1])
-                    elif parts[0] == "mouse":
-                        last_mouse = tuple(parts[1:4])
-                    writer.write(instruction(*parts))
+                        writer.write(instruction(*parts))
+                    else:
+                        if parts[0] == "mouse":
+                            last_mouse = tuple(parts[1:4])
+                        writer.write(instruction(*parts))
                 elif (microphone and audio_stream is None and isinstance(parts, list) and len(parts) == 3
                       and parts[0] == "audio" and isinstance(parts[1], str)
                       and parts[1].isascii() and parts[1].isdigit() and len(parts[1]) <= 2 and int(parts[1]) < 64
@@ -279,7 +283,7 @@ async def serve(settings, read_setting, send, packet, join=None) -> None:
 
     tasks = []
     try:
-        send({"type":"desktop-ready", "backend":settings["backend"], "control":True, "clipboard":True,
+        send({"type":"desktop-ready", "backend":settings["backend"], "control":True, "clipboard":True, "keyboardTap":True,
               "audio":settings["backend"] == "rdp", "microphone":settings["backend"] == "rdp",
               "provider_id":connection,
               "sources":[{"id":"desktop", "title":settings.get("remote_app") or "Full desktop"}]})

@@ -178,6 +178,7 @@ class TerminalSession:
         self.buffer = bytearray()
         self.base = 0  # Absolute output offset of buffer[0].
         self.received = 0  # Input bytes written to the PTY.
+        self.input_lock = asyncio.Lock()
         self.exited = False
         self.ending = False
         self.attachment: Attachment | None = None
@@ -259,19 +260,22 @@ class TerminalSession:
                 attachment.position += len(chunk)
                 self.changed.notify_all()
 
-    async def _write_input(self, data: memoryview) -> None:
-        while data:
-            try:
-                written = os.write(self.fd, data)
-            except BlockingIOError:
-                await wait_for_fd(self.fd, writable=True)
-                continue
-            except OSError as exc:
-                if exc.errno != errno.EIO:
-                    raise
-                written = len(data)  # SSH exited; the bytes have nowhere to go.
-            self.received += written
-            data = data[written:]
+    async def _write_input(self, attachment: Attachment, data: memoryview) -> None:
+        async with self.input_lock:
+            # A resume can occur while the old writer waits on a full PTY.
+            # Stop before writing any bytes the new attachment will replay.
+            while data and self.attachment is attachment:
+                try:
+                    written = os.write(self.fd, data)
+                except BlockingIOError:
+                    await wait_for_fd(self.fd, writable=True)
+                    continue
+                except OSError as exc:
+                    if exc.errno != errno.EIO:
+                        raise
+                    written = len(data)  # SSH exited; the bytes have nowhere to go.
+                self.received += written
+                data = data[written:]
 
     async def _receive_input(self, attachment: Attachment) -> None:
         websocket = attachment.websocket
@@ -279,7 +283,7 @@ class TerminalSession:
             if self.attachment is not attachment:
                 return  # A resumed connection owns the input count now.
             if not isinstance(message, str):
-                await self._write_input(memoryview(message))
+                await self._write_input(attachment, memoryview(message))
                 continue
             control = control_message(message)
             kind = control.get("type")

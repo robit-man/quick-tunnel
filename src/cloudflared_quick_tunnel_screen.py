@@ -434,7 +434,7 @@ class Screen:
             self.pressed.discard(key)
             self.xtest.fake_input(self.display, self.X.KeyRelease, key)
             return
-        if not down or not self.inside(self.display.get_input_focus().focus):
+        if not down or code in self.pressed_codes or not self.inside(self.display.get_input_focus().focus):
             return
         name = key_name(code)
         key = self.display.keysym_to_keycode(self.XK.string_to_keysym(name)) if name else 0
@@ -610,6 +610,7 @@ def run_screen(screen, settings, audio):
     check()
     send({"type": "desktop-ready", "backend": settings.get("backend", "x11"),
           "sources": screen.extensions(), "cursor": screen.cursor_available, "control": screen.can_control,
+          "keyboardTap": True,
           "clipboard": clipboard.read is not None, "tileSize": TILE_SIZE,
           "audio": audio.playback, "microphone": audio.microphone})
     for message in screen_messages(check, audio):
@@ -657,6 +658,8 @@ def run_screen(screen, settings, audio):
                 screen.mouse(message)
             elif kind == "desktop-key":
                 screen.key(message)
+                if message.get("tap") is True and message.get("down") is True:
+                    screen.key({"code": message.get("code"), "down": False})
             elif kind == "desktop-text":
                 text = message.get("text")
                 if isinstance(text, str) and 0 < len(text) <= 512 and "\0" not in text:
