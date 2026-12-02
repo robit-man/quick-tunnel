@@ -69,6 +69,7 @@ class TrayStartTests(unittest.TestCase):
         def run(*args, capture=False):
             if args[1] == "list-sessions":
                 return subprocess.CompletedProcess(args, 0, stdout="1 1000\n2 1001\n3 1002\n4 1003\n")
+            self.assertEqual(args[2:6], ("--property=User", "--property=Type", "--property=Remote", "--property=Active"))
             sessions = [
                 ("wayland", "no", "yes"), ("tty", "yes", "yes"),
                 ("x11", "no", "no"), ("x11", "no", "yes"),

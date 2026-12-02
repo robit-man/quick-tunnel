@@ -22,7 +22,8 @@ def desktop_users():
     for row in listing.stdout.splitlines():
         if not row.split():
             continue
-        session = run("loginctl", "show-session", "--property=User,Type,Remote,Active",
+        session = run("loginctl", "show-session", "--property=User", "--property=Type",
+                      "--property=Remote", "--property=Active",
                       "--", row.split()[0], capture=True)
         if session.returncode:
             continue
