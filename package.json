@@ -1,0 +1,28 @@
+{
+  "name": "@robit/quick-tunnel",
+  "version": "2.12.1",
+  "description": "Install Quick Tunnel and its TTY relay from verified release installers",
+  "license": "MIT",
+  "bin": {
+    "quick-tunnel": "./npm/quick-tunnel.mjs"
+  },
+  "files": [
+    "npm/quick-tunnel.mjs",
+    "npm/installers.json"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/robit-man/quick-tunnel.git"
+  },
+  "homepage": "https://github.com/robit-man/quick-tunnel#readme",
+  "bugs": {
+    "url": "https://github.com/robit-man/quick-tunnel/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  }
+}

@@ -10,6 +10,16 @@ Choose **Install** in [TTY](https://robit-man.github.io/tty/) or download a pack
 
 macOS apps are ad hoc signed, and macOS and Windows installers are unsigned. The release publishes SHA-256 checksums for each download.
 
+### Install with npm
+
+This command requires Node.js 22 or later.
+
+```sh
+npx --yes @robit/quick-tunnel install
+```
+
+The command selects the installer for your platform, verifies its SHA-256 checksum, and opens the normal system installer. On Debian and Ubuntu, it uses apt to upgrade an existing Quick Tunnel package in place.
+
 ### Headless install on Debian or Ubuntu
 
 Run this one-liner on a systemd host as the non-root account that will own the Relay. It downloads and verifies the matching x64 or ARM64 package, installs OpenSSH, enables the system services, and writes only the Relay key to standard output.
