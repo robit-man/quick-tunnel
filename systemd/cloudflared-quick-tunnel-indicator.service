@@ -1,6 +1,6 @@
 [Unit]
 Description=Cloudflare Quick Tunnel tray indicator
-Documentation=https://github.com/robit-man/cloudflared-quick-tunnel-tray
+Documentation=https://github.com/robit-man/quick-tunnel
 PartOf=graphical-session.target
 After=graphical-session.target
 ConditionEnvironment=|DISPLAY

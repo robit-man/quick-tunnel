@@ -88,6 +88,10 @@ PY
 
 broker=cloudflared-quick-tunnel.service
 tray=cloudflared-quick-tunnel-indicator.service
+fresh_install=false
+if [ ! -e "/etc/systemd/system/$broker" ]; then
+    fresh_install=true
+fi
 exec 9>/run/cloudflared-quick-tunnel-install.lock
 flock 9
 
@@ -239,6 +243,9 @@ cat > "$manifest" <<'FILES'
 0644 revision /usr/local/share/cloudflared-quick-tunnel/revision
 0755 src/cloudflared_quick_tunnel_ctl.py /usr/local/bin/cloudflared-quick-tunnelctl
 0755 src/cloudflared_quick_tunnel_qtty.py /usr/local/bin/qtty
+0644 src/cloudflared_quick_tunnel_vault.py /usr/local/libexec/cloudflared_quick_tunnel_vault.py
+0755 src/cloudflared_quick_tunnel_vault_key.py /usr/local/libexec/quick-tunnel-vault-key
+0644 src/cloudflared_quick_tunnel_tray_start.py /usr/local/libexec/cloudflared_quick_tunnel_tray_start.py
 0755 src/cloudflared_quick_tunnel_wssh.py /usr/local/bin/wssh
 0755 src/cloudflared_quick_tunnel_indicator.py /usr/local/bin/cloudflared-quick-tunnel-indicator
 0644 systemd/cloudflared-quick-tunnel.service /etc/systemd/system/cloudflared-quick-tunnel.service
@@ -260,12 +267,6 @@ while read -r mode source destination; do
         cp -a -- "$destination" "$stage/old$destination"
     fi
 done < "$manifest"
-
-desktop_user=$(printenv SUDO_USER || :)
-desktop_uid=
-if [ -n "$desktop_user" ] && [ "$desktop_user" != root ]; then
-    desktop_uid=$(id -u "$desktop_user")
-fi
 
 for bus in /run/user/[0-9]*/bus; do
     [ -S "$bus" ] || continue
@@ -299,8 +300,6 @@ for uid in $managers; do
         *)
             if [ -n "$retired" ]; then
                 active_trays="$active_trays $uid"
-                restart_trays="$restart_trays $uid"
-            elif [ "$uid" = "$desktop_uid" ]; then
                 restart_trays="$restart_trays $uid"
             fi
             ;;
@@ -350,5 +349,8 @@ done
 for uid in $restart_trays; do
     user_ctl "$uid" start "$tray"
 done
+if [ "$fresh_install" = true ]; then
+    /usr/bin/python3 -I /usr/local/libexec/cloudflared_quick_tunnel_tray_start.py start
+fi
 
 echo "Installed Cloudflare Quick Tunnel broker and per-user tray indicator."

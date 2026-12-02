@@ -1,3 +1,4 @@
+import json
 import os
 import pty
 import select
@@ -84,6 +85,24 @@ asyncio.run(forward(Remote(), 0))
 
 
 class WsshReconnectTests(unittest.IsolatedAsyncioTestCase):
+    async def test_saved_password_requires_a_trusted_host_fingerprint(self):
+        fingerprint = "SHA256:" + "A" * 43
+        challenge = json.dumps({"type": "ssh-password", "hostKey": fingerprint, "challenge": "test"})
+        ready = json.dumps({"type": "ready", "hostKey": fingerprint, "auth": "password"})
+        with patch.object(wssh, "terminal_size", return_value={"cols": 80, "rows": 24}):
+            for expected in (None, "SHA256:" + "B" * 43):
+                terminal = AsyncMock()
+                terminal.recv.return_value = challenge
+                with patch("builtins.input", return_value="n"):
+                    with self.assertRaises(ValueError):
+                        await wssh.authenticate(terminal, "dev", 0, expected, "saved", None, False, saved=True)
+                self.assertEqual(terminal.send.await_count, 1)
+            terminal = AsyncMock()
+            terminal.recv.side_effect = [challenge, ready]
+            with patch("builtins.input", return_value="y"):
+                await wssh.authenticate(terminal, "dev", 0, None, "saved", None, False, saved=True)
+            self.assertEqual(json.loads(terminal.send.await_args.args[0])["password"], "saved")
+
     async def test_restores_qtty_after_transport_restarts(self):
         @asynccontextmanager
         async def relay(*_):
@@ -93,7 +112,7 @@ class WsshReconnectTests(unittest.IsolatedAsyncioTestCase):
         ready = {"type": "ready"}
         attempts = 0
 
-        async def attach(_terminal, _fd, _psk, _address, _ready, location, _upload):
+        async def attach(_terminal, _fd, _psk, _address, _ready, location, _upload, *_):
             nonlocal attempts
             attempts += 1
             if attempts == 1:

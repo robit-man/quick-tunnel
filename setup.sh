@@ -66,7 +66,7 @@ install_cloudflared() {
 
 main() {
     if [ ! -d /run/systemd/system ] || ! command -v systemctl >/dev/null 2>&1; then
-        fail "Cloudflare Quick Tunnel Tray needs a running systemd system manager."
+        fail "Quick Tunnel needs a running systemd system manager."
     fi
     is_root=false
     if [ "$(id -u)" -eq 0 ]; then
@@ -86,15 +86,15 @@ main() {
         project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
     fi
     if [ -z "$project_dir" ] || [ ! -f "$project_dir/install.sh" ] || [ ! -d "$project_dir/src" ]; then
-        echo "Downloading Cloudflare Quick Tunnel Tray."
-        download 'https://api.github.com/repos/robit-man/cloudflared-quick-tunnel-tray/commits/main' \
+        echo "Downloading Quick Tunnel."
+        download 'https://api.github.com/repos/robit-man/quick-tunnel/commits/main' \
             "$work_dir/revision" --header 'Accept: application/vnd.github.sha' --header 'Cache-Control: no-cache'
         revision=$(cat "$work_dir/revision")
         case "$revision" in
             *[!0-9a-f]*) fail "GitHub returned an invalid commit ID." ;;
         esac
         [ "${#revision}" -eq 40 ] || fail "GitHub returned an invalid commit ID."
-        download "https://codeload.github.com/robit-man/cloudflared-quick-tunnel-tray/tar.gz/$revision" \
+        download "https://codeload.github.com/robit-man/quick-tunnel/tar.gz/$revision" \
             "$work_dir/source.tar.gz"
         project_dir="$work_dir/source"
         mkdir "$project_dir"

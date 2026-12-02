@@ -1,17 +1,17 @@
 [Setup]
 AppId=CloudflaredQuickTunnelTray
-AppName=Cloudflare Quick Tunnel Tray
+AppName=Quick Tunnel
 AppVersion={#TrayVersion}
 AppPublisher=robit-man
-AppPublisherURL=https://github.com/robit-man/cloudflared-quick-tunnel-tray
+AppPublisherURL=https://github.com/robit-man/quick-tunnel
 DefaultDirName={localappdata}\Programs\Cloudflare Quick Tunnel Tray
-DefaultGroupName=Cloudflare Quick Tunnel Tray
+DefaultGroupName=Quick Tunnel
 DisableProgramGroupPage=yes
 ArchitecturesAllowed=x64os
 ArchitecturesInstallIn64BitMode=x64os
 PrivilegesRequired=lowest
 OutputDir=..\release
-OutputBaseFilename=quick-tunnel-tray-windows-amd64
+OutputBaseFilename=quick-tunnel-windows-amd64
 SolidCompression=yes
 UninstallDisplayIcon={app}\QuickTunnelTray.exe
 RestartApplications=no
@@ -20,7 +20,7 @@ RestartApplications=no
 Source: "..\dist\QuickTunnelTray\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\Cloudflare Quick Tunnel Tray"; Filename: "{app}\QuickTunnelTray.exe"
+Name: "{group}\Quick Tunnel"; Filename: "{app}\QuickTunnelTray.exe"
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "CloudflareQuickTunnelTray"; ValueData: """{app}\QuickTunnelTray.exe"" --login"; Check: FirstInstall
@@ -28,7 +28,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\QuickTunnelTray.exe"; Parameters: "--after-update"; Flags: nowait runasoriginaluser; Check: IsUpgrade
-Filename: "{app}\QuickTunnelTray.exe"; Description: "Open Cloudflare Quick Tunnel Tray"; Flags: nowait postinstall skipifsilent; Check: FirstInstall
+Filename: "{app}\QuickTunnelTray.exe"; Parameters: "--login"; Flags: nowait runasoriginaluser; Check: FirstInstall
 
 [Code]
 var

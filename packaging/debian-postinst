@@ -27,11 +27,13 @@ if [ "${1:-}" = configure ]; then
         systemctl daemon-reload
         if [ -n "${2:-}" ]; then
             deb-systemd-invoke try-restart "$broker"
+            /usr/bin/python3 -I /usr/libexec/cloudflared_quick_tunnel_tray_start.py try-restart
         else
             deb-systemd-invoke start "$broker"
             if systemctl is-enabled --quiet "$timer"; then
                 deb-systemd-invoke start "$timer" || :
             fi
+            /usr/bin/python3 -I /usr/libexec/cloudflared_quick_tunnel_tray_start.py start
         fi
     fi
 fi

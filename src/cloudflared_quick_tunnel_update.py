@@ -21,7 +21,8 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
-REPOSITORY = "robit-man/cloudflared-quick-tunnel-tray"
+REPOSITORY = "robit-man/quick-tunnel"
+LEGACY_REPOSITORY = "robit-man/cloudflared-quick-tunnel-tray"
 COMMIT_URL = f"https://api.github.com/repos/{REPOSITORY}/commits/main"
 GIT_REFS_URL = f"https://github.com/{REPOSITORY}.git/info/refs?service=git-upload-pack"
 ARCHIVE_URL = f"https://codeload.github.com/{REPOSITORY}/tar.gz"
@@ -59,7 +60,17 @@ def download(url: str, maximum: int, accept: str) -> bytes:
         "User-Agent": "cloudflared-quick-tunnel-tray",
         "Cache-Control": "no-cache",
     })
-    with build_opener(NoRedirect()).open(request, timeout=12) as response:
+    opener = build_opener(NoRedirect())
+    try:
+        response = opener.open(request, timeout=12)
+    except HTTPError as error:
+        if error.code != 404 or f"/{REPOSITORY}/" not in url:
+            raise
+        error.close()
+        # A transition release can install before the GitHub repository is renamed.
+        legacy = url.replace(f"/{REPOSITORY}/", f"/{LEGACY_REPOSITORY}/", 1)
+        response = opener.open(Request(legacy, headers=dict(request.header_items())), timeout=12)
+    with response:
         payload = response.read(maximum + 1)
     if len(payload) > maximum:
         raise ValueError("GitHub response exceeds the download limit")
@@ -109,11 +120,14 @@ def installed_revision() -> str | None:
 
 
 def unpack_source(archive: bytes, revision: str, project: Path) -> None:
-    archive_root = f"{REPOSITORY.rsplit('/', 1)[1]}-{revision}"
+    roots = {f"{repository.rsplit('/', 1)[1]}-{revision}" for repository in (REPOSITORY, LEGACY_REPOSITORY)}
+    archive_root = None
     remaining = SOURCE_LIMIT
     with tarfile.open(fileobj=io.BytesIO(archive), mode="r|gz") as source:
         for member in source:
             root, *parts = member.name.split("/")
+            if archive_root is None and root in roots:
+                archive_root = root
             if root != archive_root or any(part in {"", ".", ".."} for part in parts):
                 raise ValueError("Unexpected path in the GitHub source archive")
             if not parts and member.isdir():
@@ -221,10 +235,13 @@ def latest_package(arch):
     tag = release.get("tag_name")
     if not isinstance(tag, str) or not re.fullmatch(r"v\d+\.\d+\.\d+", tag, flags=re.ASCII):
         raise ValueError("GitHub returned an invalid release tag.")
-    name = f"quick-tunnel-tray-linux-{arch}.deb"
+    name = f"quick-tunnel-linux-{arch}.deb"
     entries = release.get("assets")
-    asset = next((entry for entry in entries if isinstance(entry, dict) and entry.get("name") == name),
-                 None) if isinstance(entries, list) else None
+    by_name = {entry.get("name"): entry for entry in entries
+               if isinstance(entry, dict) and isinstance(entry.get("name"), str)} if isinstance(entries, list) else {}
+    if name not in by_name and (legacy := f"quick-tunnel-tray-linux-{arch}.deb") in by_name:
+        name = legacy
+    asset = by_name.get(name)
     size, digest = (asset.get("size"), asset.get("digest")) if asset else (None, None)
     if type(size) is not int or not 0 < size <= PACKAGE_LIMIT or not isinstance(digest, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
         raise ValueError(f"GitHub did not publish a SHA-256 digest for {name}.")
@@ -235,7 +252,16 @@ def fetch_package(version, target, size, digest):
     request = Request(f"{ASSET_URL}/v{version}/{target.name}", headers={"User-Agent": DEB_PACKAGE})
     checksum = hashlib.sha256()
     remaining = size
-    with build_opener(ReleaseAssetRedirect()).open(request, timeout=30) as response, target.open("xb") as package:
+    opener = build_opener(ReleaseAssetRedirect())
+    try:
+        response = opener.open(request, timeout=30)
+    except HTTPError as error:
+        if error.code != 404:
+            raise
+        error.close()
+        legacy = request.full_url.replace(f"/{REPOSITORY}/", f"/{LEGACY_REPOSITORY}/", 1)
+        response = opener.open(Request(legacy, headers=dict(request.header_items())), timeout=30)
+    with response, target.open("xb") as package:
         while chunk := response.read(min(65536, remaining + 1)):
             remaining -= len(chunk)
             if remaining < 0:

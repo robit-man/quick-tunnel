@@ -43,6 +43,7 @@ FINGERPRINT = re.compile(r"SHA256:[A-Za-z0-9+/]{43}")
 PROTOCOL = "tty.relay.v1"
 LOCATION = re.compile(rb"\x1b\](5379;qtty;|7;)([^\x07\x1b]{0,8192})(?:\x07|\x1b\\)")
 QTTY_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31}")
+SCREEN_STYLE = re.compile(rb"\x1b\[[0-9;]*m")
 
 
 def decode_endpoint(value: str) -> tuple[bytes, str | None]:
@@ -135,11 +136,15 @@ class TerminalLocation:
             self.tail = b"\x1b" if output.endswith(b"\x1b") else b""
 
 
-async def forward(terminal: SecureSocket, fd: int, location: TerminalLocation | None = None) -> None:
+async def forward(terminal: SecureSocket, fd: int, location: TerminalLocation | None = None,
+                  sudo_user: str = "", sudo_password: str = "") -> None:
     loop = asyncio.get_running_loop()
     readable, resized, stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    sudo_prompt = b"[sudo] password for " + sudo_user.encode() + b":" if sudo_password else b""
+    tail = b""
 
     async def send_input():
+        nonlocal tail
         while True:
             await readable.wait()
             readable.clear()
@@ -150,6 +155,11 @@ async def forward(terminal: SecureSocket, fd: int, location: TerminalLocation | 
                 continue
             if not data:
                 return
+            if sudo_prompt and data == b"\x07" and SCREEN_STYLE.sub(b"", tail).rstrip(b" ").endswith(sudo_prompt):
+                tail = b""
+                data = sudo_password.encode() + b"\n"
+            else:
+                tail = b""
             await terminal.send(data)
 
     async def send_resize():
@@ -159,10 +169,13 @@ async def forward(terminal: SecureSocket, fd: int, location: TerminalLocation | 
             await terminal.send(json.dumps({"type": "resize", **terminal_size(fd)}))
 
     async def receive_output():
+        nonlocal tail
         async for message in terminal:
             if isinstance(message, bytes):
                 if location:
                     location.read(message)
+                if sudo_prompt:
+                    tail = (tail + message)[-512:]
                 sys.stdout.buffer.write(message)
                 sys.stdout.buffer.flush()
             elif control(message).get("type") == "closed":
@@ -283,10 +296,10 @@ async def serve_uploads(path: Path, psk, address, ready, location):
     return await asyncio.start_unix_server(receive, path, limit=16384)
 
 
-async def login(user: str, psk: bytes, address: str | None, expected: str | None, upload_socket: Path | None) -> None:
+async def login(user: str, psk: bytes, address: str | None, expected: str | None, upload_socket: Path | None,
+                *, password=None, sudo_password="", saved=False, fingerprint_fd=None) -> None:
     token = base64.urlsafe_b64encode(psk).decode("ascii").rstrip("=")
     address = address or await asyncio.to_thread(resolve, token)
-    password = None
     location = TerminalLocation()
     reconnect_deadline = None
     verified = False
@@ -297,10 +310,14 @@ async def login(user: str, psk: bytes, address: str | None, expected: str | None
                 async with relay_connection(psk, address) as terminal:
                     fd = device.fileno()
                     ready, password, expected = await authenticate(terminal, user, fd, expected, password,
-                                                                    location.qtty, bool(upload_socket))
+                                                                    location.qtty, bool(upload_socket), saved=saved)
+                    if not verified and fingerprint_fd is not None:
+                        os.write(fingerprint_fd, expected.encode())
                     verified = True
                     reconnect_deadline = None
-                    await attach_terminal(terminal, fd, psk, address, ready, location, upload_socket)
+                    if sudo_password:
+                        print("Ctrl+G fills the saved remote password at this user's sudo prompt.", file=sys.stderr)
+                    await attach_terminal(terminal, fd, psk, address, ready, location, upload_socket, user, sudo_password)
                     return
             except (WebSocketException, OSError, TimeoutError):
                 if not verified:
@@ -313,7 +330,7 @@ async def login(user: str, psk: bytes, address: str | None, expected: str | None
                 await asyncio.sleep(2)
 
 
-async def authenticate(terminal, user, fd, expected, password, name, resumable):
+async def authenticate(terminal, user, fd, expected, password, name, resumable, saved=False):
     hello = {"type": "hello", "v": 1, "auth": "password", "user": user, **terminal_size(fd)}
     if resumable:
         hello["resume"] = True
@@ -329,6 +346,9 @@ async def authenticate(terminal, user, fd, expected, password, name, resumable):
         raise ValueError("The remote machine did not offer an SSH password login.")
     if expected and host_key != expected:
         raise ValueError("The remote SSH fingerprint does not match.")
+    if saved and not expected:
+        if input(f"Trust SSH fingerprint {host_key} for {user}? [y/N] ").strip().lower() != "y":
+            raise ValueError("SSH fingerprint was not accepted.")
     if password is None:
         password = getpass.getpass(f"{user} SSH password ({host_key}): ")
     await terminal.send(json.dumps({"type": "ssh-password", "challenge": challenge, "password": password}))
@@ -338,16 +358,31 @@ async def authenticate(terminal, user, fd, expected, password, name, resumable):
     return ready, password, host_key
 
 
-async def attach_terminal(terminal, fd, psk, address, ready, location, upload_socket):
+async def attach_terminal(terminal, fd, psk, address, ready, location, upload_socket, sudo_user="", sudo_password=""):
     if upload_socket and ready.get("files") and ready.get("session") and ready.get("resume"):
         listener = await serve_uploads(upload_socket, psk, address, ready, location)
         try:
             async with listener:
-                await forward(terminal, fd, location)
+                await forward(terminal, fd, location, sudo_user, sudo_password)
         finally:
             upload_socket.unlink(missing_ok=True)
     else:
-        await forward(terminal, fd, location)
+        await forward(terminal, fd, location, sudo_user, sudo_password)
+
+
+def read_credentials(fd: int) -> dict:
+    from cloudflared_quick_tunnel_vault import validate
+
+    if fd < 3:
+        raise ValueError("Saved credentials require a dedicated file descriptor.")
+    with os.fdopen(fd, "rb") as source:
+        payload = source.read(8193)
+    if len(payload) > 8192:
+        raise ValueError("Saved credential data is too large.")
+    try:
+        return validate(json.loads(payload))
+    except (UnicodeError, json.JSONDecodeError):
+        raise ValueError("Invalid saved credential data.") from None
 
 
 def main() -> int:
@@ -357,6 +392,8 @@ def main() -> int:
     parser.add_argument("--host-key", help="expected OpenSSH SHA256 fingerprint")
     parser.add_argument("--raw", action="store_true", help="use the current terminal without tabs or splits")
     parser.add_argument("--upload-socket", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--credentials-fd", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--fingerprint-fd", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     user, endpoint = destination_parts(args.destination or "", args.login)
     if user is not None and not USER.fullmatch(user):
@@ -366,6 +403,16 @@ def main() -> int:
     try:
         if not sys.stdin.isatty():
             raise ValueError("Open wssh from an interactive terminal.")
+        if args.credentials_fd is not None:
+            if not args.raw or (args.fingerprint_fd is not None and
+                                (args.fingerprint_fd < 3 or args.fingerprint_fd == args.credentials_fd)):
+                raise ValueError("Invalid saved credential file descriptors.")
+            profile = read_credentials(args.credentials_fd)
+            psk, address = decode_endpoint(profile["endpoint"])
+            asyncio.run(login(profile["user"], psk, address, profile["host_key"] or None, args.upload_socket,
+                              password=profile["password"] or None, sudo_password=profile["sudo_password"],
+                              saved=True, fingerprint_fd=args.fingerprint_fd))
+            return 0
         workspace = _program.parent.parent / "libexec/wssh-ui"
         if not args.raw and not args.host_key and os.access(workspace, os.X_OK):
             os.execv(workspace, [str(workspace), str(_program), args.destination or "", user or ""])

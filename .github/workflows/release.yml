@@ -1,4 +1,4 @@
-name: Release tray installers
+name: Release Quick Tunnel installers
 
 on:
   push:
@@ -41,9 +41,10 @@ jobs:
           bash packaging/fetch-cloudflared.sh "cloudflared-linux-$ARCH" vendor
           bash packaging/build-wssh.sh vendor/wssh
           python3 tests/wssh-workspace-live.py vendor/wssh/wssh-ui
+          python3 tests/qtty-workspace-live.py vendor/wssh/wssh-ui
           bash packaging/build-deb.sh "${VERSION#v}" "$ARCH" "vendor/cloudflared-linux-$ARCH" release vendor/wssh
-          dpkg-deb --info "release/quick-tunnel-tray-linux-$ARCH.deb"
-          dpkg-deb --extract "release/quick-tunnel-tray-linux-$ARCH.deb" package
+          dpkg-deb --info "release/quick-tunnel-linux-$ARCH.deb"
+          dpkg-deb --extract "release/quick-tunnel-linux-$ARCH.deb" package
           package/usr/libexec/cloudflared-quick-tunnel-cloudflared --version
           test -x package/usr/bin/cloudflared-quick-tunnel-indicator
           test -f package/etc/xdg/autostart/cloudflared-quick-tunnel-indicator.desktop
@@ -60,6 +61,8 @@ jobs:
           grep -q -- '--auto-package' package/usr/lib/systemd/system/cloudflared-quick-tunnel-auto-update.service
           test -x package/usr/bin/tty-desktop
           test -x package/usr/libexec/wssh-ui
+          test -x package/usr/libexec/quick-tunnel-vault-key
+          test -x package/usr/bin/qtty
           test -x package/usr/bin/wssh
           python3 -m py_compile package/usr/bin/wssh
           package/usr/bin/tty-desktop --help | grep -- enable-rdp
@@ -84,7 +87,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - name: Build and verify macOS disk image
+      - name: Build and verify macOS installers
         env:
           GH_TOKEN: ${{ github.token }}
           ARCH: ${{ matrix.arch }}
@@ -99,20 +102,28 @@ jobs:
           app='dist/QuickTunnelTray.app'
           plist="$app/Contents/Info.plist"
           plutil -insert LSUIElement -bool YES "$plist"
+          plutil -replace CFBundleDisplayName -string 'Quick Tunnel' "$plist" || plutil -insert CFBundleDisplayName -string 'Quick Tunnel' "$plist"
           plutil -replace CFBundleShortVersionString -string "${VERSION#v}" "$plist" || plutil -insert CFBundleShortVersionString -string "${VERSION#v}" "$plist"
           plutil -replace CFBundleVersion -string "${VERSION#v}" "$plist" || plutil -insert CFBundleVersion -string "${VERSION#v}" "$plist"
           codesign --force --deep --sign - "$app"
           codesign --verify --deep --strict "$app"
           "$app/Contents/MacOS/QuickTunnelTray" --self-test
-          mkdir -p disk release
-          mv "$app" 'disk/Cloudflare Quick Tunnel Tray.app'
-          ln -s /Applications disk/Applications
-          hdiutil create -volname 'Cloudflare Quick Tunnel Tray' -srcfolder disk -format UDZO "release/quick-tunnel-tray-macos-$ARCH.dmg"
-          hdiutil verify "release/quick-tunnel-tray-macos-$ARCH.dmg"
+          mkdir -p package-root/Applications disk release
+          mv "$app" 'package-root/Applications/Cloudflare Quick Tunnel Tray.app'
+          chmod +x packaging/macos-scripts/postinstall
+          pkgbuild --root package-root --install-location / --scripts packaging/macos-scripts \
+            --identifier com.robitman.quicktunneltray.installer --version "${VERSION#v}" "release/quick-tunnel-macos-$ARCH.pkg"
+          pkgutil --expand "release/quick-tunnel-macos-$ARCH.pkg" expanded
+          cmp packaging/macos-scripts/postinstall expanded/Scripts/postinstall
+          cp "release/quick-tunnel-macos-$ARCH.pkg" disk/'Install Quick Tunnel.pkg'
+          hdiutil create -volname 'Quick Tunnel' -srcfolder disk -format UDZO "release/quick-tunnel-macos-$ARCH.dmg"
+          hdiutil verify "release/quick-tunnel-macos-$ARCH.dmg"
       - uses: actions/upload-artifact@v4
         with:
           name: macos-${{ matrix.arch }}
-          path: release/*.dmg
+          path: |
+            release/*.dmg
+            release/*.pkg
           if-no-files-found: error
 
   windows:
@@ -146,11 +157,13 @@ jobs:
           }
           & $compiler "/DTrayVersion=$($env:VERSION.TrimStart('v'))" packaging/windows.iss
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $setup = Start-Process -FilePath release/quick-tunnel-tray-windows-amd64.exe -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-' -Wait -PassThru
+          $setup = Start-Process -FilePath release/quick-tunnel-windows-amd64.exe -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /LOG=setup.log' -PassThru
+          if (!$setup.WaitForExit(120000)) { throw 'Quick Tunnel installer did not finish' }
           if ($setup.ExitCode) { exit $setup.ExitCode }
           $app = Join-Path $env:LOCALAPPDATA 'Programs\Cloudflare Quick Tunnel Tray\QuickTunnelTray.exe'
           $startup = Get-ItemPropertyValue 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' CloudflareQuickTunnelTray
           if ($startup -ne ('"{0}" --login' -f $app)) { throw 'Tray startup registration is missing or invalid' }
+          if (!(Select-String -Path setup.log -SimpleMatch 'Parameters: --login')) { throw 'Installer did not launch the tray' }
           $smoke = Start-Process -FilePath $app -ArgumentList '--self-test' -Wait -PassThru
           exit $smoke.ExitCode
       - uses: actions/upload-artifact@v4
@@ -174,8 +187,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd release
-          sha256sum quick-tunnel-tray-* > SHA256SUMS
+          # Existing installers and older download links look up these asset names.
+          for asset in quick-tunnel-*.deb quick-tunnel-*.dmg quick-tunnel-*.exe; do
+            ln "$asset" "quick-tunnel-tray-${asset#quick-tunnel-}"
+          done
+          sha256sum quick-tunnel-* > SHA256SUMS
           gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "Cloudflare Quick Tunnel Tray $VERSION" --generate-notes \
-            quick-tunnel-tray-linux-{amd64,arm64}.deb quick-tunnel-tray-macos-{amd64,arm64}.dmg \
-            quick-tunnel-tray-windows-amd64.exe SHA256SUMS
+            --title "Quick Tunnel $VERSION" --generate-notes quick-tunnel-* SHA256SUMS

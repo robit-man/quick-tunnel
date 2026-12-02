@@ -1,6 +1,6 @@
 [Unit]
 Description=Per-user Cloudflare Quick Tunnel broker
-Documentation=https://github.com/robit-man/cloudflared-quick-tunnel-tray
+Documentation=https://github.com/robit-man/quick-tunnel
 Wants=network-online.target
 After=network-online.target
 

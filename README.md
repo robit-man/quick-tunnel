@@ -1,40 +1,40 @@
-# Cloudflared Quick Tunnel Tray
+# Quick Tunnel
 
 ## Install
 
-Choose **Install** in [TTY](https://robit-man.github.io/tty/) or download a package from the [latest release](https://github.com/robit-man/cloudflared-quick-tunnel-tray/releases/latest).
+Choose **Install** in [TTY](https://robit-man.github.io/tty/) or download a package from the [latest release](https://github.com/robit-man/quick-tunnel/releases/latest).
 
-- **macOS (Apple silicon or Intel)** — Open the matching `.dmg`, drag the app to Applications, and launch it. Enable **Remote Login** in System Settings → General → Sharing for Browser Terminal and select which accounts may log in.
-- **Windows (x64)** — Run the `.exe` installer and open the tray from Start. Browser Terminal uses a non-root user and OpenSSH in the default WSL 2 distribution. On Debian or Ubuntu in WSL, run `sudo apt install openssh-server python3-cryptography python3-websockets`, then `sudo service ssh start`. Use your WSL SSH username in TTY. The native SSH tunnel action targets the Windows OpenSSH server.
-- **Debian / Ubuntu (x64 or ARM64)** — Run `sudo apt install ./quick-tunnel-tray-linux-<arch>.deb` and open Cloudflare Quick Tunnel from your applications menu. Enable your local SSH server for Browser Terminal. Update this installation by installing the newer package with apt. For older `setup.sh` installations, keep using `setup.sh` or remove the source installation before switching to apt.
+- **macOS (Apple silicon or Intel)** — Run the matching `.pkg` installer, also available inside the `.dmg`. The tray starts for the signed-in desktop user. Enable **Remote Login** in System Settings → General → Sharing for Browser Terminal and select which accounts may log in.
+- **Windows (x64)** — Run the `.exe` installer. It starts the tray and registers it to run on sign-in by default. Browser Terminal uses a non-root user and OpenSSH in the default WSL 2 distribution. On Debian or Ubuntu in WSL, run `sudo apt install openssh-server python3-cryptography python3-websockets`, then `sudo service ssh start`. Use your WSL SSH username in TTY. The native SSH tunnel action targets the Windows OpenSSH server.
+- **Debian / Ubuntu (x64 or ARM64)** — Run `sudo apt install ./quick-tunnel-linux-<arch>.deb` to start the broker. The tray opens in an active desktop session, or on your next graphical sign-in. Enable your local SSH server for Browser Terminal. Update this installation by installing the newer package with apt. For older `setup.sh` installations, keep using `setup.sh` or remove the source installation before switching to apt.
 
-macOS builds are ad hoc signed and Windows installers are unsigned. The release publishes SHA-256 checksums for all five downloads.
+macOS apps are ad hoc signed, and macOS and Windows installers are unsigned. The release publishes SHA-256 checksums for each download.
 
 ### Headless install on Debian or Ubuntu
 
 Run this one-liner on a systemd host as the non-root account that will own the Relay. It downloads and verifies the matching x64 or ARM64 package, installs OpenSSH, enables the system services, and writes only the Relay key to standard output.
 
 ```sh
-( set -e; { sudo apt-get update; sudo apt-get install -y ca-certificates curl; tmp=$(mktemp -d); trap 'rm -rf -- "$tmp"' EXIT; chmod 755 "$tmp"; cd "$tmp"; release=https://github.com/robit-man/cloudflared-quick-tunnel-tray/releases/latest/download; package=quick-tunnel-tray-linux-$(dpkg --print-architecture).deb; curl -fsSLO "$release/$package" -O "$release/SHA256SUMS"; sha256sum --check --ignore-missing SHA256SUMS; sudo apt-get install -y openssh-server "./$package"; sudo systemctl enable --now ssh.service cloudflared-quick-tunnel.service cloudflared-quick-tunnel-auto-update.timer; } >&2; cloudflared-quick-tunnelctl start --relay --json | python3 -c 'import json, sys; key = json.load(sys.stdin)["relay_key"]; print(key) if key else sys.exit("Relay is not ready")' )
+( set -e; { sudo apt-get update; sudo apt-get install -y ca-certificates curl; tmp=$(mktemp -d); trap 'rm -rf -- "$tmp"' EXIT; chmod 755 "$tmp"; cd "$tmp"; release=https://github.com/robit-man/quick-tunnel/releases/latest/download; package=quick-tunnel-linux-$(dpkg --print-architecture).deb; curl -fsSLO "$release/$package" -O "$release/SHA256SUMS"; sha256sum --check --ignore-missing SHA256SUMS; sudo apt-get install -y openssh-server "./$package"; sudo systemctl enable --now ssh.service cloudflared-quick-tunnel.service cloudflared-quick-tunnel-auto-update.timer; } >&2; cloudflared-quick-tunnelctl start --relay --json | python3 -c 'import json, sys; key = json.load(sys.stdin)["relay_key"]; print(key) if key else sys.exit("Relay is not ready")' )
 ```
 
-The headless installer enables the release update timer. It verifies Debian updates against the published SHA-256 digest and installs them after browser terminals detach. Existing headless installs older than v2.8.1 need one package upgrade to add the timer. Run the headless installer again as the same Unix user when the host is idle.
+The headless installer enables the release update timer. It verifies Debian updates against the published SHA-256 digest and installs them while sessions are connected. Saved qtty sessions can be reattached after the broker restarts. Existing headless installs older than v2.8.1 need one package upgrade to add the timer. After the repository rename, run the headless installer again once as the same Unix user if an older automatic updater stopped finding releases.
 
-The Debian package starts the broker as a system service. The tray starts when a user signs into a graphical desktop, or opens Cloudflare Quick Tunnel from the applications menu.
+The Debian package also works with an SSH-only login. Run `qtty` to manage a headless host.
 
 Paste the key into TTY and sign in with your SSH account. With the same Unix account and Relay state, the key survives reboots and network moves. The host reconnects over outbound HTTPS WebSocket on TCP port 443. Keep the key private. [Open TTY](https://tty.pointblankllc.com/)
 
 ## Linux setup from source
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/robit-man/cloudflared-quick-tunnel-tray/main/setup.sh | sh
+curl -fsSL https://raw.githubusercontent.com/robit-man/quick-tunnel/main/setup.sh | sh
 ```
 
 Run this from your desktop session. Setup installs dependencies on Debian,
 Ubuntu, Fedora, and Arch Linux, downloads `cloudflared` if needed, and starts
 the broker and your tray indicator. It uses `sudo` for system installation.
 
-[![CI](https://github.com/robit-man/cloudflared-quick-tunnel-tray/actions/workflows/ci.yml/badge.svg)](https://github.com/robit-man/cloudflared-quick-tunnel-tray/actions/workflows/ci.yml)
+[![CI](https://github.com/robit-man/quick-tunnel/actions/workflows/ci.yml/badge.svg)](https://github.com/robit-man/quick-tunnel/actions/workflows/ci.yml)
 
 A tray app for creating disposable
 [Cloudflare Quick Tunnels](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/do-more-with-tunnels/trycloudflare/).
@@ -71,14 +71,24 @@ existing SSH daemon on `127.0.0.1:22`.
 
 On other distributions, install the system dependencies before running setup.
 
+## qtty workspace on Linux
+
+Run `qtty` from a terminal on a machine with the Debian package installed. Use the mouse or **↑**, **↓**, and **Enter**. Switch sections with **Tab** or **F1–F3**.
+
+- **Sessions** lists running qtty, tmux, and GNU Screen sessions and lets you open a shell or start a persistent qtty session.
+- **Relay** shows the key and a scannable terminal QR, starts or stops tunnels, and edits the same startup and update settings as the tray. Start the Relay here if you just installed on a headless host.
+- **Remote** connects with a Relay key or saves it with your SSH username, an optional SSH password, and an optional remote sudo password.
+
+Choose **Unlock saved endpoints with sudo** and authenticate as your local Unix account according to its sudo policy. The vault stores endpoint details in an encrypted file under your XDG state directory. Each local account has its own root-protected vault key on this machine. The first saved connection asks you to confirm the remote SSH fingerprint. At a matching remote sudo prompt, press **Ctrl+G** to use the saved remote sudo password. Lock the vault manually or quit qtty to clear its unlocked key.
+
 On Wayland, the copy actions use `wl-copy` from the `wl-clipboard` package
 when available and falls back to the desktop's XWayland clipboard bridge.
 
 ## Install from a checkout
 
 ```bash
-git clone https://github.com/robit-man/cloudflared-quick-tunnel-tray.git
-cd cloudflared-quick-tunnel-tray
+git clone https://github.com/robit-man/quick-tunnel.git
+cd quick-tunnel
 ./setup.sh
 ```
 

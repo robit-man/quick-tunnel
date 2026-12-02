@@ -1,5 +1,5 @@
 [Unit]
-Description=Update Cloudflare Quick Tunnel Tray from GitHub
+Description=Update Quick Tunnel from GitHub
 
 [Service]
 Type=oneshot

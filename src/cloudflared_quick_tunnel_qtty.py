@@ -25,7 +25,7 @@ import termios
 import textwrap
 import time
 import tty
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 # The installed command and its holder use the same /usr or /usr/local prefix.
@@ -404,6 +404,28 @@ def print_sessions() -> int:
     return 0
 
 
+def workspace_request() -> int:
+    from cloudflared_quick_tunnel_qr import relay_qr_text
+    from cloudflared_quick_tunnel_vault import request as vault_request
+
+    try:
+        data = json.loads(sys.stdin.buffer.read(16385))
+        op = data.get("op")
+        if op == "sessions":
+            result = {"items": [asdict(item) for item in picker_items(False, host_sessions())], "name": free_name()}
+        elif op == "qr":
+            result = relay_qr_text(data["key"])
+        elif op == "vault":
+            result = vault_request(data)
+        else:
+            raise ValueError("Unknown qtty workspace request")
+        print(json.dumps({"ok": True, "value": result}))
+    except (OSError, TypeError, KeyError, AttributeError, ValueError) as problem:
+        message = str(problem) if isinstance(problem, ValueError) and not isinstance(problem, json.JSONDecodeError) else "Qtty could not complete the request"
+        print(json.dumps({"ok": False, "error": message}))
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="qtty", description=__doc__.splitlines()[0])
     parser.add_argument("--sessions", action="store_true", help="list sessions (same as qtty ls)")
@@ -421,6 +443,10 @@ def main() -> int:
     login.add_argument("name", nargs="?")
     login.add_argument("--fork", metavar="NAME", help="start a new session in NAME's directory")
     commands.add_parser("serve", help=argparse.SUPPRESS)
+    commands.add_parser("workspace-request", help=argparse.SUPPRESS)
+    commands.add_parser("workspace-capture", help=argparse.SUPPRESS)
+    commands.add_parser("workspace-port", help=argparse.SUPPRESS)
+    commands.add_parser("shell", help=argparse.SUPPRESS)
     args = parser.parse_args()
     for value in (getattr(args, "name", None), getattr(args, "fork", None)):
         if value is not None and not NAME_RE.fullmatch(value):
@@ -436,6 +462,32 @@ def main() -> int:
     if args.command == "serve":
         asyncio.run(serve())
         return 0
+    if args.command == "workspace-request":
+        return workspace_request()
+    if args.command == "workspace-capture":
+        from cloudflared_quick_tunnel_vault import capture
+
+        try:
+            print(json.dumps({"ok": True, "value": capture()}))
+        except (OSError, EOFError, KeyboardInterrupt, ValueError) as error:
+            print(json.dumps({"ok": False, "error": str(error) or "Canceled"}))
+        return 0
+    if args.command == "workspace-port":
+        try:
+            print("Local TCP port [22]: ", end="", file=sys.stderr, flush=True)
+            with open("/dev/tty", encoding="utf-8") as tty:
+                line = tty.readline()
+            if not line:
+                raise ValueError
+            port = int(line.strip() or "22")
+            if not 1 <= port <= 65535:
+                raise ValueError
+            print(json.dumps({"ok": True, "value": port}))
+        except (OSError, KeyboardInterrupt, ValueError):
+            print(json.dumps({"ok": False, "error": "Enter a port from 1 to 65535."}))
+        return 0
+    if args.command == "shell":
+        exec_shell()
     if args.command == "kill":
         known = any(item["name"] == args.name for item in sessions())
         if not known:
@@ -448,6 +500,9 @@ def main() -> int:
         return 0 if attach(args.name) != "missing" else 1
     if not os.isatty(0):
         return print_sessions()
+    workspace = _program.parent.parent / "libexec/wssh-ui"
+    if args.command is None and os.isatty(1) and os.access(workspace, os.X_OK):
+        os.execv(workspace, [str(workspace), "--qtty-workspace", str(_program)])
     return run_picker(login=args.command == "login", first=getattr(args, "name", None),
                       fork=getattr(args, "fork", None))
 
