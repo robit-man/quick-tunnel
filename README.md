@@ -20,6 +20,8 @@ Run this one-liner on a systemd host as the non-root account that will own the R
 
 The headless installer enables the release update timer. It verifies Debian updates against the published SHA-256 digest and installs them after browser terminals detach. Existing headless installs older than v2.8.1 need one package upgrade to add the timer. Run the headless installer again as the same Unix user when the host is idle.
 
+The Debian package starts the broker as a system service. The tray starts when a user signs into a graphical desktop, or opens Cloudflare Quick Tunnel from the applications menu.
+
 Paste the key into TTY and sign in with your SSH account. With the same Unix account and Relay state, the key survives reboots and network moves. The host reconnects over outbound HTTPS WebSocket on TCP port 443. Keep the key private. [Open TTY](https://tty.pointblankllc.com/)
 
 ## Linux setup from source
@@ -47,8 +49,8 @@ The browser uses a standalone static page and needs no `cloudflared` installatio
 
 - A hardened system service that brokers Quick Tunnels.
 - One isolated tunnel slot per Unix UID, authenticated with `SO_PEERCRED`.
-- A globally enabled systemd user service that starts the tray in graphical
-  sessions and stops that user's tunnel when the tray session ends.
+- A systemd user service for the tray that starts in graphical sessions
+  and stops that user's tunnel when the tray session ends.
 - A CLI for scripting and troubleshooting.
 - `qtty`, which keeps terminal sessions running between browser visits.
 

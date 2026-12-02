@@ -3,6 +3,8 @@ Description=Cloudflare Quick Tunnel tray indicator
 Documentation=https://github.com/robit-man/cloudflared-quick-tunnel-tray
 PartOf=graphical-session.target
 After=graphical-session.target
+ConditionEnvironment=|DISPLAY
+ConditionEnvironment=|WAYLAND_DISPLAY
 
 [Service]
 Type=simple

@@ -27,6 +27,8 @@ while read -r mode source destination; do
     chmod "$mode" "$stage$destination"
 done < <(awk '/^cat > "\$manifest" <<.FILES./ { files=1; next } /^FILES$/ { files=0 } files' install.sh)
 
+install -Dm644 xdg/cloudflared-quick-tunnel-indicator.desktop \
+    "$stage/etc/xdg/autostart/cloudflared-quick-tunnel-indicator.desktop"
 install -Dm755 "$cloudflared" "$stage/usr/libexec/cloudflared-quick-tunnel-cloudflared"
 install -Dm644 "$(dirname "$cloudflared")/cloudflared-LICENSE" "$stage/usr/share/doc/cloudflared-quick-tunnel-tray/cloudflared-LICENSE"
 install -Dm644 LICENSE "$stage/usr/share/doc/cloudflared-quick-tunnel-tray/copyright"
