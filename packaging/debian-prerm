@@ -1,7 +1,8 @@
 #!/bin/sh
 set -eu
 
-if [ "${1:-}" = remove ] && [ -d /run/systemd/system ]; then
+if [ "${1:-}" = remove ] && [ -d /run/systemd/system ] &&
+    [ "${QUICK_TUNNEL_PACKAGE_CUTOVER:-}" != 1 ]; then
     deb-systemd-invoke stop cloudflared-quick-tunnel-auto-update.timer cloudflared-quick-tunnel-auto-update.service
     deb-systemd-invoke --user stop cloudflared-quick-tunnel-indicator.service || :
     deb-systemd-invoke stop cloudflared-quick-tunnel.service

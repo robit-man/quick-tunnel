@@ -28,7 +28,8 @@ GIT_REFS_URL = f"https://github.com/{REPOSITORY}.git/info/refs?service=git-uploa
 ARCHIVE_URL = f"https://codeload.github.com/{REPOSITORY}/tar.gz"
 RELEASE_URL = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"
 ASSET_URL = f"https://github.com/{REPOSITORY}/releases/download"
-DEB_PACKAGE = "cloudflared-quick-tunnel-tray"
+DEB_PACKAGE = "quick-tunnel"
+LEGACY_DEB_PACKAGE = "cloudflared-quick-tunnel-tray"
 INSTALLED_REVISION = Path("/usr/local/share/cloudflared-quick-tunnel/revision")
 BROKER_SOCKET = "/run/cloudflared-quick-tunnel/control.sock"
 CTL = "/usr/local/bin/cloudflared-quick-tunnelctl"
@@ -57,7 +58,7 @@ class ReleaseAssetRedirect(HTTPRedirectHandler):
 def download(url: str, maximum: int, accept: str) -> bytes:
     request = Request(url, headers={
         "Accept": accept,
-        "User-Agent": "cloudflared-quick-tunnel-tray",
+        "User-Agent": "quick-tunnel",
         "Cache-Control": "no-cache",
     })
     opener = build_opener(NoRedirect())
@@ -235,12 +236,10 @@ def latest_package(arch):
     tag = release.get("tag_name")
     if not isinstance(tag, str) or not re.fullmatch(r"v\d+\.\d+\.\d+", tag, flags=re.ASCII):
         raise ValueError("GitHub returned an invalid release tag.")
-    name = f"quick-tunnel-linux-{arch}.deb"
+    name = f"quick-tunnel-{arch}.deb"
     entries = release.get("assets")
     by_name = {entry.get("name"): entry for entry in entries
                if isinstance(entry, dict) and isinstance(entry.get("name"), str)} if isinstance(entries, list) else {}
-    if name not in by_name and (legacy := f"quick-tunnel-tray-linux-{arch}.deb") in by_name:
-        name = legacy
     asset = by_name.get(name)
     size, digest = (asset.get("size"), asset.get("digest")) if asset else (None, None)
     if type(size) is not int or not 0 < size <= PACKAGE_LIMIT or not isinstance(digest, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
@@ -273,20 +272,26 @@ def fetch_package(version, target, size, digest):
 
 
 def available_package():
-    status = subprocess.check_output(
-        ["/usr/bin/dpkg-query", "-W", "-f=${db:Status-Status}\t${Version}", DEB_PACKAGE], text=True
-    ).strip().split("\t")
-    if len(status) != 2 or status[0] != "installed":
-        raise ValueError("The tray is not installed as a Debian package.")
+    inventory = subprocess.run(
+        ["/usr/bin/dpkg-query", "-W", "-f=${Package}\t${db:Status-Status}\t${Version}\n",
+         DEB_PACKAGE, LEGACY_DEB_PACKAGE], text=True, capture_output=True, check=False,
+    )
+    versions = {name: version for line in inventory.stdout.splitlines()
+                for name, status, version in [line.split("\t")] if status == "installed"}
+    installed = DEB_PACKAGE if DEB_PACKAGE in versions else LEGACY_DEB_PACKAGE
+    if installed not in versions:
+        raise ValueError("Quick Tunnel is not installed as a Debian package.")
     arch = subprocess.check_output(["/usr/bin/dpkg", "--print-architecture"], text=True).strip()
     if arch not in ("amd64", "arm64"):
         raise ValueError(f"No Debian package published for {arch}.")
     version, name, size, digest = latest_package(arch)
-    newer = subprocess.run(["/usr/bin/dpkg", "--compare-versions", version, "gt", status[1]], check=False)
+    # The legacy bridge and the renamed package share a release version.
+    comparison = "gt" if installed == DEB_PACKAGE else "ge"
+    newer = subprocess.run(["/usr/bin/dpkg", "--compare-versions", version, comparison, versions[installed]], check=False)
     if newer.returncode == 1:
-        return status[1], arch, None
+        return versions[installed], arch, None
     newer.check_returncode()
-    return status[1], arch, (version, name, size, digest)
+    return versions[installed], arch, (version, name, size, digest)
 
 
 def install_package_automatically():
@@ -306,10 +311,11 @@ def install_package_automatically():
         if fields != [DEB_PACKAGE, version, arch]:
             raise ValueError("Downloaded Debian package metadata does not match the release.")
         slots = tunnel_slots(strict=True)
-        print(f"Installing Cloudflare Quick Tunnel package {version}.", flush=True)
+        print(f"Installing Quick Tunnel package {version}.", flush=True)
         os.chmod(directory, 0o755)
         subprocess.run(["/usr/bin/apt-get", "install", "-y", str(package)], check=True,
-                       stdin=subprocess.DEVNULL, env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"})
+                       stdin=subprocess.DEVNULL, env={**os.environ, "DEBIAN_FRONTEND": "noninteractive",
+                                                      "QUICK_TUNNEL_PACKAGE_CUTOVER": "1"})
     restore_tunnels(slots, PACKAGE_CTL)
 
 
@@ -328,7 +334,8 @@ def main() -> int:
             print(json.dumps({"installed": installed_revision(), "latest": latest_revision()}))
         elif args.check_package:
             installed, _, release = available_package()
-            print(json.dumps({"installed": installed, "latest": release[0] if release else installed}))
+            print(json.dumps({"installed": installed, "latest": release[0] if release else installed,
+                              "updateAvailable": release is not None}))
         elif args.auto:
             install_automatically()
         elif args.auto_package:

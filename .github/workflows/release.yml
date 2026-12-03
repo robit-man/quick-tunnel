@@ -43,8 +43,9 @@ jobs:
           python3 tests/wssh-workspace-live.py vendor/wssh/wssh-ui
           python3 tests/qtty-workspace-live.py vendor/wssh/wssh-ui
           bash packaging/build-deb.sh "${VERSION#v}" "$ARCH" "vendor/cloudflared-linux-$ARCH" release vendor/wssh
-          dpkg-deb --info "release/quick-tunnel-linux-$ARCH.deb"
-          dpkg-deb --extract "release/quick-tunnel-linux-$ARCH.deb" package
+          test "$(dpkg-deb -f "release/quick-tunnel-$ARCH.deb" Package)" = quick-tunnel
+          test "$(dpkg-deb -f "release/quick-tunnel-linux-$ARCH.deb" Package)" = cloudflared-quick-tunnel-tray
+          dpkg-deb --extract "release/quick-tunnel-$ARCH.deb" package
           package/usr/libexec/cloudflared-quick-tunnel-cloudflared --version
           test -x package/usr/bin/cloudflared-quick-tunnel-indicator
           test -f package/etc/xdg/autostart/cloudflared-quick-tunnel-indicator.desktop
@@ -80,7 +81,7 @@ jobs:
       matrix:
         include:
           - {arch: amd64, runner: macos-15-intel}
-          - {arch: arm64, runner: macos-15}
+          - {arch: arm64, runner: macos-26}
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
@@ -188,7 +189,7 @@ jobs:
         run: |
           cd release
           # Existing installers and older download links look up these asset names.
-          for asset in quick-tunnel-*.deb quick-tunnel-*.dmg quick-tunnel-*.exe; do
+          for asset in quick-tunnel-*.dmg quick-tunnel-*.exe; do
             ln "$asset" "quick-tunnel-tray-${asset#quick-tunnel-}"
           done
           sha256sum quick-tunnel-* > SHA256SUMS

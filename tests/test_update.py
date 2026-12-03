@@ -152,22 +152,35 @@ class AutomaticUpdateTests(unittest.TestCase):
 
 class PackageUpdateTests(unittest.TestCase):
     def test_package_status_reports_only_a_newer_installable_release(self) -> None:
-        release = ("2.9.4", "quick-tunnel-tray-linux-amd64.deb", 512, "d" * 64)
-        for installed, expected in (("2.9.2", release), ("2.9.4", None), ("2.9.5", None)):
+        release = ("2.12.2", "quick-tunnel-amd64.deb", 512, "d" * 64)
+        for package, installed, code, expected in (
+            ("quick-tunnel", "2.12.1", 0, release),
+            ("quick-tunnel", "2.12.2", 1, None),
+            ("cloudflared-quick-tunnel-tray", "2.12.2", 0, release),
+        ):
             with (
                 self.subTest(installed=installed),
                 patch.object(update, "latest_package", return_value=release),
-                patch.object(update.subprocess, "check_output", side_effect=[f"installed\t{installed}", "amd64"]),
+                patch.object(update.subprocess, "check_output", return_value="amd64"),
+                patch.object(update.subprocess, "run", side_effect=[
+                    subprocess.CompletedProcess([], 1, stdout=f"{package}\tinstalled\t{installed}\n"),
+                    subprocess.CompletedProcess([], code),
+                ]) as run,
             ):
                 self.assertEqual(update.available_package(), (installed, "amd64", expected))
+                comparison = "gt" if package == "quick-tunnel" else "ge"
+                self.assertEqual(run.call_args.args[0][-2:], [comparison, installed])
 
     def test_release_requires_a_digest_for_the_requested_architecture(self) -> None:
         release = {
             "tag_name": "v2.8.1",
-            "assets": [{"name": "quick-tunnel-tray-linux-amd64.deb", "size": 512, "digest": "sha256:" + "c" * 64}],
+            "assets": [
+                {"name": "quick-tunnel-linux-amd64.deb", "size": 512, "digest": "sha256:" + "f" * 64},
+                {"name": "quick-tunnel-amd64.deb", "size": 512, "digest": "sha256:" + "c" * 64},
+            ],
         }
         with patch.object(update, "download", return_value=json.dumps(release).encode()):
-            self.assertEqual(update.latest_package("amd64"), ("2.8.1", "quick-tunnel-tray-linux-amd64.deb", 512, "c" * 64))
+            self.assertEqual(update.latest_package("amd64"), ("2.8.1", "quick-tunnel-amd64.deb", 512, "c" * 64))
             with self.assertRaisesRegex(ValueError, "digest"):
                 update.latest_package("arm64")
 
@@ -192,15 +205,19 @@ class PackageUpdateTests(unittest.TestCase):
             patch.object(update, "fetch_package") as fetch,
             patch.object(update, "tunnel_slots", return_value=[busy]) as slots,
             patch.object(update.subprocess, "check_output",
-                         side_effect=["installed\t2.5.0", "amd64", "cloudflared-quick-tunnel-tray\t2.8.1\tamd64"]),
-            patch.object(update.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run,
+                         side_effect=["amd64", "quick-tunnel\t2.8.1\tamd64"]),
+            patch.object(update.subprocess, "run", side_effect=[
+                subprocess.CompletedProcess([], 1, stdout="cloudflared-quick-tunnel-tray\tinstalled\t2.5.0\n"),
+                *[subprocess.CompletedProcess([], 0)] * 3,
+            ]) as run,
             patch("builtins.print"),
         ):
             update.install_package_automatically()
         fetch.assert_called_once()
         slots.assert_called_once_with(strict=True)
-        self.assertEqual(run.call_args_list[0].args[0],
-                         ["/usr/bin/dpkg", "--compare-versions", "2.8.1", "gt", "2.5.0"])
-        self.assertEqual(run.call_args_list[1].args[0][:3], ["/usr/bin/apt-get", "install", "-y"])
-        self.assertEqual(run.call_args_list[2].args[0][-4:],
+        self.assertEqual(run.call_args_list[1].args[0],
+                         ["/usr/bin/dpkg", "--compare-versions", "2.8.1", "ge", "2.5.0"])
+        self.assertEqual(run.call_args_list[2].args[0][:3], ["/usr/bin/apt-get", "install", "-y"])
+        self.assertEqual(run.call_args_list[2].kwargs["env"]["QUICK_TUNNEL_PACKAGE_CUTOVER"], "1")
+        self.assertEqual(run.call_args_list[3].args[0][-4:],
                          ["--", "/usr/bin/cloudflared-quick-tunnelctl", "start", "--browser"])

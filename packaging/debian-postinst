@@ -5,28 +5,40 @@ broker=cloudflared-quick-tunnel.service
 timer=cloudflared-quick-tunnel-auto-update.timer
 
 if [ "${1:-}" = configure ]; then
-    if deb-systemd-helper was-enabled "$broker"; then
-        deb-systemd-helper enable "$broker" >/dev/null
-    else
-        deb-systemd-helper update-state "$broker" >/dev/null
+    # Serialize with the legacy source installer and migrate its metadata before
+    # the package starts any services.
+    exec 9>/run/cloudflared-quick-tunnel-install.lock
+    flock 9
+    migrated=
+    if [ -z "${2:-}" ]; then
+        if [ -d /run/systemd/system ]; then
+            /usr/bin/python3 -I /usr/libexec/cloudflared_quick_tunnel_relay_settings.py
+        fi
+        migrated=$(/usr/bin/python3 -I /usr/libexec/quick-tunnel-migrate-source)
     fi
+    for unit in "$broker" "$timer"; do
+        if [ "$migrated" = source ] && ! systemctl --root=/ is-enabled --quiet "$unit"; then
+            deb-systemd-helper update-state "$unit" >/dev/null
+        elif deb-systemd-helper was-enabled "$unit"; then
+            deb-systemd-helper enable "$unit" >/dev/null
+        else
+            deb-systemd-helper update-state "$unit" >/dev/null
+        fi
+    done
     if [ -n "${2:-}" ]; then
         # The desktop session now starts the tray through XDG autostart.
         # Remove only the global links recorded by the previous package.
         deb-systemd-helper --user purge cloudflared-quick-tunnel-indicator.service >/dev/null
-    fi
-    if deb-systemd-helper was-enabled "$timer"; then
-        deb-systemd-helper enable "$timer" >/dev/null
-    else
-        deb-systemd-helper update-state "$timer" >/dev/null
     fi
     if [ -d /run/systemd/system ]; then
         if [ -n "${2:-}" ]; then
             /usr/bin/python3 -I /usr/libexec/cloudflared_quick_tunnel_relay_settings.py
         fi
         systemctl daemon-reload
-        if [ -n "${2:-}" ]; then
-            deb-systemd-invoke try-restart "$broker"
+        if [ -n "${2:-}" ] || [ "${QUICK_TUNNEL_PACKAGE_CUTOVER:-}" = 1 ] || [ "$migrated" = source ]; then
+            if systemctl is-active --quiet "$broker"; then
+                deb-systemd-invoke try-restart "$broker"
+            fi
             /usr/bin/python3 -I /usr/libexec/cloudflared_quick_tunnel_tray_start.py try-restart
         else
             deb-systemd-invoke start "$broker"

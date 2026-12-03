@@ -6,6 +6,11 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
+if [ -f /usr/lib/systemd/system/cloudflared-quick-tunnel.service ]; then
+    echo "Quick Tunnel is managed by apt. Remove the Debian package through apt." >&2
+    exit 1
+fi
+
 systemctl stop cloudflared-quick-tunnel-update.service 2>/dev/null || true
 systemctl disable --now cloudflared-quick-tunnel-auto-update.timer 2>/dev/null || true
 systemctl disable --now cloudflared-quick-tunnel.service 2>/dev/null || true

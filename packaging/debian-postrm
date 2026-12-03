@@ -1,6 +1,13 @@
 #!/bin/sh
 set -eu
 
+if [ "${QUICK_TUNNEL_PACKAGE_CUTOVER:-}" = 1 ]; then
+    exit 0
+fi
+if [ "${DPKG_MAINTSCRIPT_PACKAGE:-}" = cloudflared-quick-tunnel-tray ] &&
+    [ "$(dpkg-query -W -f='${db:Status-Status}' quick-tunnel 2>/dev/null || :)" = installed ]; then
+    exit 0
+fi
 if [ "${1:-}" = remove ] || [ "${1:-}" = purge ]; then
     deb-systemd-helper purge cloudflared-quick-tunnel.service >/dev/null
     deb-systemd-helper purge cloudflared-quick-tunnel-auto-update.timer >/dev/null

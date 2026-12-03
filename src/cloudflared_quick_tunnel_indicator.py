@@ -81,7 +81,8 @@ def check_update() -> str | None:
     if result.returncode:
         raise RuntimeError("Couldn’t check GitHub for an update. Try again later.")
     revisions = json.loads(result.stdout)
-    return revisions["latest"] if revisions["latest"] != revisions["installed"] else None
+    available = revisions.get("updateAvailable", revisions["latest"] != revisions["installed"])
+    return revisions["latest"] if available else None
 
 
 def automatic_updates_active() -> bool:

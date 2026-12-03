@@ -9,7 +9,7 @@ fi
 project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 
 if [ -f /usr/lib/systemd/system/cloudflared-quick-tunnel.service ]; then
-    echo "Cloudflare Quick Tunnel Tray is managed by apt. Install an updated .deb to upgrade." >&2
+    echo "Quick Tunnel is managed by apt. Install an updated .deb to upgrade." >&2
     exit 1
 fi
 
@@ -353,4 +353,4 @@ if [ "$fresh_install" = true ]; then
     /usr/bin/python3 -I /usr/local/libexec/cloudflared_quick_tunnel_tray_start.py start
 fi
 
-echo "Installed Cloudflare Quick Tunnel broker and per-user tray indicator."
+echo "Installed Quick Tunnel broker and per-user tray indicator."
