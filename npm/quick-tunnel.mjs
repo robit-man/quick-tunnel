@@ -14,9 +14,13 @@ const installers = JSON.parse(readFileSync(new URL("installers.json", import.met
 const releases = "https://github.com/robit-man/quick-tunnel/releases";
 
 function selectInstaller() {
-  const platform = { linux: ["linux", "deb"], darwin: ["macos", "pkg"], win32: ["windows", "exe"] }[process.platform];
+  const platform = {
+    linux: ["quick-tunnel", "deb"],
+    darwin: ["quick-tunnel-macos", "pkg"],
+    win32: ["quick-tunnel-windows", "exe"],
+  }[process.platform];
   const architecture = { x64: "amd64", arm64: "arm64" }[process.arch];
-  const name = platform && `quick-tunnel-${platform[0]}-${architecture}.${platform[1]}`;
+  const name = platform && `${platform[0]}-${architecture}.${platform[1]}`;
   if (!name || !Object.hasOwn(installers, name)) {
     throw new Error(`There is no installer for ${process.platform}/${process.arch}. See ${releases}/tag/v${version}.`);
   }

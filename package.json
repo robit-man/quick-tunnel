@@ -1,6 +1,6 @@
 {
   "name": "@robit/quick-tunnel",
-  "version": "2.12.1",
+  "version": "2.12.2",
   "description": "Install Quick Tunnel and its TTY relay from verified release installers",
   "license": "MIT",
   "bin": {
