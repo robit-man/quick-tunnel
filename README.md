@@ -424,6 +424,8 @@ Cloudflare Tunnel instead of a Quick Tunnel.
 From a checkout of the release tag, run the same packaging scripts used by CI.
 Each installer includes a checksum-pinned `cloudflared` binary. Sign in to the
 GitHub CLI (`gh auth login`) before building so the scripts can fetch it.
+To rebuild v2.12.3, use the packaging scripts from `main` with the tagged app
+source. The standalone build commands were added after that tag.
 
 **Debian packages** (Linux with Node.js/npm, Python 3, `dpkg-deb`, and
 `readelf`). Either architecture can be built from x86-64 or AArch64 Linux. The
@@ -449,6 +451,15 @@ a disposable Windows test host.
 
 ```powershell
 pwsh -File packaging/build-windows.ps1 -Version (git describe --tags --exact-match)
+```
+
+The `.exe` can also be built on Linux in a 64-bit Wine prefix with 32-bit
+support. Install 64-bit Windows Python 3.12 to `C:\Python312` and Inno Setup 6
+to `C:\Inno` in that prefix, or pass the paths to `python.exe` and `ISCC.exe`
+as the third and fourth arguments. On a headless builder, use an Xvfb display.
+
+```bash
+bash packaging/build-windows.sh "$(git describe --tags --exact-match)" release
 ```
 
 Collect all the outputs in `release/` on the publishing machine. With Python
