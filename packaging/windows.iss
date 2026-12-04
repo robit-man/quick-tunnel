@@ -1,3 +1,10 @@
+#ifndef BuildOutput
+  #define BuildOutput "..\dist"
+#endif
+#ifndef ReleaseOutput
+  #define ReleaseOutput "..\release"
+#endif
+
 [Setup]
 AppId=CloudflaredQuickTunnelTray
 AppName=Quick Tunnel
@@ -10,14 +17,14 @@ DisableProgramGroupPage=yes
 ArchitecturesAllowed=x64os
 ArchitecturesInstallIn64BitMode=x64os
 PrivilegesRequired=lowest
-OutputDir=..\release
+OutputDir={#ReleaseOutput}
 OutputBaseFilename=quick-tunnel-windows-amd64
 SolidCompression=yes
 UninstallDisplayIcon={app}\QuickTunnelTray.exe
 RestartApplications=no
 
 [Files]
-Source: "..\dist\QuickTunnelTray\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#BuildOutput}\QuickTunnelTray\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\Quick Tunnel"; Filename: "{app}\QuickTunnelTray.exe"

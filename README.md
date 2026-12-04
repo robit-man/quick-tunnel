@@ -421,10 +421,51 @@ Cloudflare Tunnel instead of a Quick Tunnel.
 
 ## Releases
 
-Push a version tag such as `v2.0.0` to build and publish the two macOS disk
-images, Windows installer, two Debian packages, and checksum file. Every
-installer includes a version and checksum-pinned Cloudflare binary. Tagged CI
-builds the artifacts on their target platforms before publishing the release.
+From a checkout of the release tag, run the same packaging scripts used by CI.
+Each installer includes a checksum-pinned `cloudflared` binary. Sign in to the
+GitHub CLI (`gh auth login`) before building so the scripts can fetch it.
+
+**Debian packages** (Linux with Node.js/npm, Python 3, `dpkg-deb`, and
+`readelf`). Either architecture can be built from x86-64 or AArch64 Linux. The
+build runs the compiled `wssh` and `qtty` tests when the target matches the host.
+
+```bash
+version=$(git describe --tags --exact-match)
+bash packaging/build-linux.sh "$version" amd64
+bash packaging/build-linux.sh "$version" arm64
+```
+
+**macOS `.pkg` and `.dmg`** (Intel or Apple silicon macOS with Python 3.12
+and Apple's `codesign`, `pkgbuild`, `pkgutil`, and `hdiutil`). Run once per
+architecture with that architecture's Python.
+
+```bash
+PYTHON=python3.12 bash packaging/build-macos.sh "$(git describe --tags --exact-match)"
+```
+
+**Windows `.exe`** (Windows x64 with PowerShell 7, Python 3.12, Git for
+Windows, and Inno Setup 6). Add `-SmokeTest` to install and verify the tray on
+a disposable Windows test host.
+
+```powershell
+pwsh -File packaging/build-windows.ps1 -Version (git describe --tags --exact-match)
+```
+
+Collect all the outputs in `release/` on the publishing machine. With Python
+3.11 or later, add the legacy download aliases and produce the checksum file.
+
+```bash
+python3 packaging/prepare-release.py release
+(cd release && sha256sum -c SHA256SUMS)
+```
+
+Pushing a version tag triggers the hosted release. If you publish the assets
+yourself, cancel any active hosted release run for the same tag first.
+
+```bash
+gh release create "$version" --verify-tag --title "Quick Tunnel $version" \
+    --generate-notes release/quick-tunnel-* release/SHA256SUMS
+```
 
 ## Service operations
 

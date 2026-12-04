@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+version=${1#v}
+output=${2:-release}
+python=${PYTHON:-python3}
+mkdir -p "$output"
+output=$(cd "$output" && pwd)
+cd "$(dirname "$0")/.."
+
+case $("$python" -c 'import platform; print(platform.system(), platform.machine())') in
+    'Darwin x86_64') arch=amd64 ;;
+    'Darwin arm64') arch=arm64 ;;
+    *) echo 'Use native macOS Python on Intel or Apple silicon.' >&2; exit 1 ;;
+esac
+
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+"$python" -m venv "$work/venv"
+venv_python="$work/venv/bin/python"
+"$venv_python" -m pip install -r packaging/desktop-requirements.txt
+bash packaging/fetch-cloudflared.sh "cloudflared-darwin-$arch.tgz" "$work/vendor"
+tar -xzf "$work/vendor/cloudflared-darwin-$arch.tgz" -C "$work/vendor"
+"$venv_python" -m PyInstaller --noconfirm --windowed --name QuickTunnelTray \
+    --workpath "$work/build" --distpath "$work/dist" --specpath "$work" \
+    --hidden-import pystray._darwin --osx-bundle-identifier com.robitman.quicktunneltray \
+    --add-binary "$work/vendor/cloudflared:." --add-data "$work/vendor/cloudflared-LICENSE:." \
+    --add-data "$PWD/LICENSE:." "$PWD/src/cloudflared_quick_tunnel_desktop.py"
+app="$work/dist/QuickTunnelTray.app"
+plist="$app/Contents/Info.plist"
+plutil -insert LSUIElement -bool YES "$plist"
+plutil -replace CFBundleDisplayName -string 'Quick Tunnel' "$plist" || plutil -insert CFBundleDisplayName -string 'Quick Tunnel' "$plist"
+plutil -replace CFBundleShortVersionString -string "$version" "$plist" || plutil -insert CFBundleShortVersionString -string "$version" "$plist"
+plutil -replace CFBundleVersion -string "$version" "$plist" || plutil -insert CFBundleVersion -string "$version" "$plist"
+codesign --force --deep --sign - "$app"
+codesign --verify --deep --strict "$app"
+"$app/Contents/MacOS/QuickTunnelTray" --self-test
+
+mkdir -p "$work/package-root/Applications" "$work/disk" "$work/scripts"
+mv "$app" "$work/package-root/Applications/Cloudflare Quick Tunnel Tray.app"
+install -m 755 packaging/macos-scripts/postinstall "$work/scripts/postinstall"
+package="$work/quick-tunnel-macos-$arch.pkg"
+image="$work/quick-tunnel-macos-$arch.dmg"
+pkgbuild --root "$work/package-root" --install-location / --scripts "$work/scripts" \
+    --identifier com.robitman.quicktunneltray.installer --version "$version" "$package"
+pkgutil --expand "$package" "$work/expanded"
+cmp packaging/macos-scripts/postinstall "$work/expanded/Scripts/postinstall"
+cp "$package" "$work/disk/Install Quick Tunnel.pkg"
+hdiutil create -volname 'Quick Tunnel' -srcfolder "$work/disk" -format UDZO "$image"
+hdiutil verify "$image"
+mv "$package" "$image" "$output/"
