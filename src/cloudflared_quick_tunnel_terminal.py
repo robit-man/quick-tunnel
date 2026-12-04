@@ -161,6 +161,7 @@ class Attachment:
         self.desktop_ready = 0
         self.desktop_provider = None
         self.upgrade_task = None
+        self.serial_active = False
 
 
 class TerminalSession:

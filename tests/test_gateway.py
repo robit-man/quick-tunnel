@@ -3,9 +3,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import secrets
 import socket
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import asynccontextmanager
@@ -17,6 +19,7 @@ from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK, Inv
 from websockets.legacy.client import connect
 
 from test_core import ROOT, load_module
+from cloudflared_quick_tunnel_terminal import wait_for_fd
 
 
 gateway = load_module("quick_tunnel_gateway", ROOT / "src/cloudflared_quick_tunnel_gateway.py")
@@ -264,6 +267,54 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                    "offset": offset, "cols": 100, "rows": 30}
         return json.dumps(request | overrides)
 
+    async def test_serial_device_bridges_binary_data_and_closes_with_the_attachment(self):
+        commands = []
+        helper = ROOT / "src/cloudflared_quick_tunnel_serial.py"
+        with (
+            self.fake_ssh("stty raw -echo && exec cat", commands),
+            patch.object(gateway, "serial_command", return_value=[sys.executable, "-I", str(helper)]) as serial_command,
+            socket.socket(socket.AF_UNIX) as master,
+        ):
+            terminal, ready = await self.open_resumable("")
+            self.addAsyncCleanup(terminal.close)
+            self.assertIs(ready["serial"], True)
+            request = {"type": "serial", "v": 1, "session": ready["session"], "resume": ready["resume"]}
+            async with self.secure_connection() as denied:
+                await denied.send(json.dumps(request))
+                self.assertEqual(json.loads(await denied.recv())["code"], "serial")
+            serial_command.assert_not_called()
+            master.bind(next(arg.split("=", 1)[1] for arg in commands[0][0] if arg.startswith("ControlPath=")))
+
+            async with self.secure_connection() as denied:
+                await denied.send(json.dumps(request | {"resume": "Z" * 43}))
+                self.assertEqual(json.loads(await denied.recv())["code"], "expired")
+            serial_command.assert_not_called()
+
+            async with self.secure_connection() as serial:
+                await serial.send(json.dumps(request))
+                result = json.loads(await asyncio.wait_for(serial.recv(), 3))
+                self.assertEqual(result["type"], "serial-ready")
+                path = Path(result["path"])
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+                try:
+                    async with self.secure_connection() as duplicate:
+                        await duplicate.send(json.dumps(request))
+                        self.assertEqual(json.loads(await duplicate.recv())["code"], "serial")
+                    incoming, outgoing = b"\x00\x03\r\n\xff", b"\x01\x80\x1b\r\n"
+                    await serial.send(incoming)
+                    self.assertEqual(json.loads(await serial.recv()), {"type": "serial-ack", "bytes": len(incoming)})
+                    await asyncio.wait_for(wait_for_fd(fd), 3)
+                    self.assertEqual(os.read(fd, len(incoming)), incoming)
+                    os.write(fd, outgoing)
+                    self.assertEqual(await asyncio.wait_for(serial.recv(), 3), outgoing)
+                    await serial.send(json.dumps({"type": "serial-ack", "bytes": len(outgoing)}))
+                    await terminal.close()
+                    await asyncio.wait_for(serial.wire.wait_closed(), 3)
+                    self.assertFalse(path.exists())
+                finally:
+                    os.close(fd)
+
     async def test_dropped_socket_resumes_with_missed_output_and_input_count(self) -> None:
         script = "stty raw -echo && printf 'ready' && exec cat"
         with self.fake_ssh(script):
@@ -281,7 +332,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             async with self.secure_connection() as second:
                 await second.send(self.resume(ready, 5))
                 resumed = json.loads(await second.recv())
-                self.assertEqual(resumed, {"type": "resumed", "v": 1, "in": 3, "offset": 5})
+                self.assertEqual(resumed, {"type": "resumed", "v": 1, "in": 3, "offset": 5, "serial": True})
                 self.assertEqual(await self.read_bytes(second, 3), b"one")
                 await second.send(b"two")
                 self.assertEqual(await self.read_bytes(second, 3), b"two")

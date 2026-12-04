@@ -333,6 +333,10 @@ class Tray:
 
 
 def main() -> int:
+    if sys.argv[1:] == ["--tty-serial"] and not WINDOWS:
+        from cloudflared_quick_tunnel_serial import main as serial
+
+        return serial()
     if not WINDOWS and "TTY_ASKPASS_SOCKET" in os.environ:
         from cloudflared_quick_tunnel_askpass import main as askpass
 
@@ -360,13 +364,18 @@ def main() -> int:
             assert (BUNDLE / "wsl" / "cloudflared_quick_tunnel_desktop_session.py").is_file()
             assert (BUNDLE / "wsl" / "cloudflared_quick_tunnel_wayland.py").is_file()
             assert (BUNDLE / "wsl" / "cloudflared_quick_tunnel_askpass.py").is_file()
+            assert (BUNDLE / "wsl" / "cloudflared_quick_tunnel_serial.py").is_file()
         else:
             from cloudflared_quick_tunnel_gateway import publish_relay, respond
             from cloudflared_quick_tunnel_screen import main as desktop_provider
+            from cloudflared_quick_tunnel_serial import DEVICE
 
             assert callable(respond) and callable(publish_relay)
             assert callable(desktop_provider)
             assert browser_command(relay=True)[-1] == "--relay-desktop"
+            serial = subprocess.run([*desktop_launcher(), "--tty-serial"], input=b"",
+                                    stdout=subprocess.PIPE, check=True, timeout=10)
+            assert DEVICE.fullmatch(serial.stdout.rstrip(b"\n"))
         return subprocess.call([str(CLOUDFLARED), "--version"], creationflags=PROCESS_FLAGS)
 
     preferences = settings_path()

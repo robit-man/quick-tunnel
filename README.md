@@ -108,6 +108,10 @@ start your tray immediately. The installer stops existing tray instances and
 the broker before replacing their files, then starts the updated services.
 Upgrading ends active tunnels and browser sessions.
 
+## Browser serial devices
+
+TTY can forward a browser-selected serial device to a private raw pseudo-terminal on the SSH host. The path appears in the serial dialog and belongs to the authenticated Unix account. The bridge uses the existing encrypted TTY connection and closes with that terminal attachment. Set baud rate and framing in the browser dialog. [TTY serial setup](https://github.com/robit-man/tty#serial-device-passthrough)
+
 ## Update a Linux setup.sh installation
 
 The tray checks this repository’s GitHub `main` branch at startup and every 30

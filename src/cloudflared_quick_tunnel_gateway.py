@@ -32,6 +32,7 @@ from cloudflared_quick_tunnel_relay import RelayIdentity, load_identity, publish
 from cloudflared_quick_tunnel_noise import MAX_MESSAGE, SecureSocket, SecureTransportError, respond  # noqa: E402
 from cloudflared_quick_tunnel_files import FileError, serve_files  # noqa: E402
 from cloudflared_quick_tunnel_display import desktop_channel, desktop_upgrade  # noqa: E402
+from cloudflared_quick_tunnel_serial import serial_channel  # noqa: E402
 from cloudflared_quick_tunnel_terminal import (  # noqa: E402
     ProtocolError, TerminalSession, control_message, dimensions, resize, start_ssh,
 )
@@ -147,6 +148,13 @@ def desktop_command(session: TerminalSession, provider: str | None = None) -> li
     if provider:
         command += ["--join", provider]
     return [*authenticated_ssh(session), "--", SSH_HOST, shlex.join(command)]
+
+
+def serial_command(session: TerminalSession) -> list[str]:
+    helper = [sys.executable, "--tty-serial"] if getattr(sys, "frozen", False) else [
+        sys.executable, "-I", str(Path(__file__).with_name("cloudflared_quick_tunnel_serial.py")),
+    ]
+    return [*authenticated_ssh(session), "--", SSH_HOST, shlex.join(helper)]
 
 
 async def files_for_session(wire: SecureSocket, session: TerminalSession, request: dict) -> None:
@@ -423,7 +431,7 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
         session.control_path = control
         ready = {"type": "ready", "v": 1}
         if resumable:
-            ready |= {"session": session_id, "resume": session.secret, "files": True}
+            ready |= {"session": session_id, "resume": session.secret, "files": True, "serial": True}
             if desktop_helper():
                 ready["desktop"] = True
                 session.upgrade_desktop = lambda attachment: desktop_upgrade(
@@ -464,7 +472,7 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
         session, offset = resume_target(request, sessions)
         resize(session.fd, *dimensions(request))
         attachment = session.claim(websocket, offset)
-        resumed = {"type": "resumed", "v": 1, "in": session.received, "offset": attachment.position}
+        resumed = {"type": "resumed", "v": 1, "in": session.received, "offset": attachment.position, "serial": True}
         if session.password_host_key:
             resumed |= {"auth": "password", "hostKey": session.password_host_key, "files": True,
                         "desktop": bool(session.upgrade_desktop)}
@@ -489,6 +497,13 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
             request = control_message(message)
             if request.get("type") == "files":
                 await files_for_session(websocket, owned_session(request, sessions), request)
+                return
+            if request.get("type") == "serial":
+                session = owned_session(request, sessions)
+                if (not session.attachment or session.exited or session.ending or
+                        not session.control_path or not session.control_path.is_socket()):
+                    raise ProtocolError("serial", "Finish signing in to the remote terminal first.")
+                await serial_channel(websocket, session.attachment, serial_command(session))
                 return
             if request.get("type") == "desktop":
                 session = owned_session(request, sessions)

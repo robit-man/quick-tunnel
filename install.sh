@@ -80,7 +80,7 @@ try:
 except (ImportError, ValueError) as exc:
     sys.exit(f"Could not load GTK or AppIndicator bindings ({exc}). Run ./setup.sh to install dependencies.")
 
-for component in ("daemon", "gateway", "noise", "terminal", "qtty", "qtty_holder", "wssh", "ctl", "indicator", "update", "qr", "relay_settings", "files", "display", "screen", "guac", "audio"):
+for component in ("daemon", "gateway", "noise", "terminal", "serial", "qtty", "qtty_holder", "wssh", "ctl", "indicator", "update", "qr", "relay_settings", "files", "display", "screen", "guac", "audio"):
     path = Path(sys.argv[1], "src", f"cloudflared_quick_tunnel_{component}.py")
     compile(path.read_bytes(), str(path), "exec")
 PY
@@ -234,6 +234,7 @@ cat > "$manifest" <<'FILES'
 0644 src/cloudflared_quick_tunnel_wayland.py /usr/local/libexec/cloudflared_quick_tunnel_wayland.py
 0755 src/cloudflared_quick_tunnel_screen.py /usr/local/bin/tty-desktop
 0644 src/cloudflared_quick_tunnel_terminal.py /usr/local/libexec/cloudflared_quick_tunnel_terminal.py
+0644 src/cloudflared_quick_tunnel_serial.py /usr/local/libexec/cloudflared_quick_tunnel_serial.py
 0644 src/cloudflared_quick_tunnel_noise.py /usr/local/libexec/cloudflared_quick_tunnel_noise.py
 0644 src/cloudflared_quick_tunnel_relay.py /usr/local/libexec/cloudflared_quick_tunnel_relay.py
 0644 src/cloudflared_quick_tunnel_relay_settings.py /usr/local/libexec/cloudflared_quick_tunnel_relay_settings.py
