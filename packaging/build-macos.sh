@@ -53,6 +53,9 @@ pkgbuild --root "$work/package-root" --install-location / --scripts "$work/scrip
 pkgutil --expand "$package" "$work/expanded"
 cmp packaging/macos-scripts/postinstall "$work/expanded/Scripts/postinstall"
 cp "$package" "$work/disk/Install Quick Tunnel.pkg"
-hdiutil create -volname 'Quick Tunnel' -srcfolder "$work/disk" -format UDZO "$image"
+# Reserve room for the image filesystem in addition to the installer payload.
+package_bytes=$(stat -f %z "$package")
+image_mib=$(( (package_bytes + 1048575) / 1048576 + 16 ))
+hdiutil create -size "${image_mib}m" -volname 'Quick Tunnel' -srcfolder "$work/disk" -format UDZO "$image"
 hdiutil verify "$image"
 mv "$package" "$image" "$output/"
