@@ -305,6 +305,9 @@ The TTY Node companion also supports Waku Relay for WebRTC signaling. Set
 and use a current TTY checkout for the companion. The browser and host can use
 gateways on different Waku nodes in the same shard. See
 [Waku gateway setup](https://github.com/robit-man/tty/blob/main/docs/decentralized-transport.md#waku-signaling).
+Zenoh works with the same companion. Use `type: "zenoh"` with
+`wss://gateway.example/v1/zenoh` and the
+[Zenoh gateway setup](https://github.com/robit-man/tty/blob/main/docs/decentralized-transport.md#zenoh-signaling).
 
 See the [shared protocol, registry schema, and migration guide](https://github.com/robit-man/tty/blob/main/docs/decentralized-transport.md)
 for browser configuration, ESP-TTY v22 wire compatibility, and operator prerequisites.
