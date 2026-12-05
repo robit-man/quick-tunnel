@@ -39,7 +39,8 @@ git init -q "$work/tty"
 git -C "$work/tty" fetch --quiet --depth=1 https://github.com/robit-man/tty.git "$revision"
 git -C "$work/tty" checkout --quiet --detach FETCH_HEAD
 test "$(git -C "$work/tty" rev-parse HEAD)" = "$revision"
-npm --prefix "$work/tty" ci --ignore-scripts --no-audit --no-fund
+# npm treats a symlinked --prefix (such as macOS /var) as a linked package.
+(cd -P "$work/tty" && npm ci --ignore-scripts --no-audit --no-fund)
 node "$packaging/bundle-peer-runtime.mjs" "$work/tty" "$output"
 printf 'TTY source %s\nNode.js %s\n' "$revision" "$node_version" > "$output/SOURCE.txt"
 
