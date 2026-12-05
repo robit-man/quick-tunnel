@@ -313,6 +313,13 @@ For Matrix, use `type: "matrix"` with `wss://gateway.example/v1/matrix` and
 For libp2p GossipSub, use `type: "libp2p"` with `wss://gateway.example/v1/libp2p`
 and the [libp2p gateway setup](https://github.com/robit-man/tty/blob/main/docs/decentralized-transport.md#libp2p-signaling).
 
+`wssh` and the `qtty` Remote tab use WebRTC providers from
+`~/.config/pointblank-tty/signaling.json`. Set the absolute `node` and
+`companion` paths on the client as well as the host. Use a current TTY checkout
+with `tty-peer-client.mjs` alongside `tty-peer-host.mjs`. The helper carries
+Noise records over the selected WebRTC connection. SSH authentication and host
+fingerprint checks remain in `wssh`.
+
 See the [shared protocol, registry schema, and migration guide](https://github.com/robit-man/tty/blob/main/docs/decentralized-transport.md)
 for browser configuration, ESP-TTY v22 wire compatibility, and operator prerequisites.
 The [browser fixture](tests/native-broker-host.py) starts a private OpenSSH

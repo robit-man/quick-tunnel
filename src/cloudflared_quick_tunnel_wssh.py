@@ -251,6 +251,64 @@ async def nkn_connection(psk: bytes, server: str):
         yield await authenticate_wire(wire, psk)
 
 
+class PeerPipe:
+    request_headers = {}
+
+    def __init__(self, process):
+        self.process = process
+
+    async def send(self, frame: bytes):
+        self.process.stdin.write(len(frame).to_bytes(2, "big") + frame)
+        await self.process.stdin.drain()
+
+    async def recv(self) -> bytes:
+        try:
+            size = int.from_bytes(await self.process.stdout.readexactly(2), "big")
+            if size < 17:
+                raise WebSocketException("Invalid record from the TTY peer companion.")
+            return await self.process.stdout.readexactly(size)
+        except asyncio.IncompleteReadError as error:
+            raise WebSocketException("The TTY peer route disconnected.") from error
+
+    async def close(self, _code=1000):
+        self.process.stdin.close()
+
+    async def wait_closed(self):
+        await self.process.wait()
+
+
+@asynccontextmanager
+async def peer_connection(psk: bytes, path: Path, config: dict, provider: str):
+    node = config.get("node", "/usr/bin/node")
+    companion = config.get("companion")
+    if not all(isinstance(value, str) and os.path.isabs(value) for value in (node, companion)):
+        raise ValueError("WebRTC signaling requires absolute node and companion paths.")
+    peer_client = Path(companion).with_name("tty-peer-client.mjs")
+    setup = json.dumps({"configFile": str(path), "type": provider,
+                        "token": base64.urlsafe_b64encode(psk).decode("ascii").rstrip("=")}).encode()
+    if len(setup) > 8192:
+        raise ValueError("TTY peer configuration path is too long.")
+    process = await asyncio.create_subprocess_exec(
+        node, "--jitless", str(peer_client), stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+    )
+    wire = PeerPipe(process)
+    try:
+        await wire.send(setup)
+        yield await authenticate_wire(wire, psk)
+    finally:
+        await wire.close()
+        try:
+            await asyncio.wait_for(wire.wait_closed(), 1)
+        except asyncio.TimeoutError:
+            if process.returncode is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+            await process.wait()
+
+
 @asynccontextmanager
 async def relay_connection(psk: bytes, address: str | None):
     path = Path.home() / ".config/pointblank-tty/signaling.json"
@@ -272,12 +330,17 @@ async def relay_connection(psk: bytes, address: str | None):
     providers = config.get("providers", [])
     if not isinstance(providers, list) or len(providers) > 12 or any(not isinstance(item, dict) for item in providers):
         raise ValueError("Invalid TTY signaling providers.")
+    peer_types = {"nats", "nostr", "mqtt", "torrent", "websocket", "firebase", "supabase",
+                  "waku", "zenoh", "matrix", "libp2p"}
     for item in providers:
-        if item.get("type") == "nkn":
+        kind = item.get("type")
+        if kind == "nkn":
             urls = item.get("urls", [item.get("url")])
             if not isinstance(urls, list) or not 1 <= len(urls) <= 8:
                 raise ValueError("Invalid NKN gateways.")
             candidates.extend(nkn_connection(psk, url) for url in urls)
+        elif isinstance(kind, str) and kind in peer_types:
+            candidates.append(peer_connection(psk, path, config, kind))
     if legacy:
         candidates.append(legacy_connection(psk, address))
     if not candidates:
