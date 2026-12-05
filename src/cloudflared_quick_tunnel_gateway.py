@@ -30,6 +30,7 @@ from websockets.legacy.server import WebSocketServerProtocol, serve
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cloudflared_quick_tunnel_relay import RelayIdentity, load_identity, publish_network, publish_relay  # noqa: E402
 from cloudflared_quick_tunnel_noise import MAX_MESSAGE, SecureSocket, SecureTransportError, respond  # noqa: E402
+from cloudflared_quick_tunnel_brokers import ESP_FRAME_LIMIT  # noqa: E402
 from cloudflared_quick_tunnel_files import FileError, serve_files  # noqa: E402
 from cloudflared_quick_tunnel_display import desktop_channel, desktop_upgrade  # noqa: E402
 from cloudflared_quick_tunnel_serial import serial_channel  # noqa: E402
@@ -390,7 +391,7 @@ async def authenticate_password(websocket, user, host_key, helper, launch):
 
 
 async def process_request(path, _headers):
-    if path != "/ws/v2":
+    if path not in ("/ws/v2", "/ws/v2/esp"):
         return HTTPStatus.NOT_FOUND, [], b"Not found\n"
     return None
 
@@ -439,6 +440,8 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
         return session, ready
 
     async def open_session(websocket: SecureSocket, hello: dict):
+        if hello.get("chat") is True:
+            raise ProtocolError("ssh_auth", "Enter the SSH username for this host.")
         user, cols, rows = login_parameters(hello)
         remote = remote_command(hello)
         resumable = hello.get("resume") is True
@@ -488,13 +491,16 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
             return
         except ConnectionClosed:
             return
-        websocket = SecureSocket(relay, incoming, outgoing)
+        max_frame = ESP_FRAME_LIMIT if relay.path == "/ws/v2/esp" else MAX_MESSAGE
+        websocket = SecureSocket(relay, incoming, outgoing, max_frame)
         try:
             try:
                 message = await asyncio.wait_for(websocket.recv(), HELLO_TIMEOUT)
             except asyncio.TimeoutError:
                 raise ProtocolError("timeout", "Timed out waiting for terminal hello") from None
             request = control_message(message)
+            if max_frame == ESP_FRAME_LIMIT and request.get("type") in ("desktop", "files", "serial"):
+                raise ProtocolError("unsupported", "This route supports terminal traffic only.")
             if request.get("type") == "files":
                 await files_for_session(websocket, owned_session(request, sessions), request)
                 return
@@ -513,6 +519,9 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
                 return
             start = {"resume": resume_session, "fork": fork_session}.get(request.get("type"), open_session)
             session, attachment, header = await start(websocket, request)
+            if max_frame == ESP_FRAME_LIMIT:
+                for capability in ("desktop", "files", "serial"):
+                    header.pop(capability, None)
             await session.serve(attachment, header)
         except ConnectionClosed:
             return

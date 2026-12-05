@@ -28,7 +28,7 @@ bash packaging/fetch-cloudflared.sh cloudflared-windows-amd64.exe "$work/vendor"
 bash packaging/fetch-cloudflared.sh cloudflared-linux-amd64 "$work/wsl"
 mv "$work/vendor/cloudflared-windows-amd64.exe" "$work/vendor/cloudflared.exe"
 mv "$work/wsl/cloudflared-linux-amd64" "$work/wsl/cloudflared"
-cp src/cloudflared_quick_tunnel_{gateway,terminal,noise,relay,files,display,screen,guac,desktop_session,wayland,audio,askpass,serial}.py "$work/wsl/"
+cp src/cloudflared_quick_tunnel_{gateway,terminal,noise,relay,brokers,text_brokers,http_broker,pkarr,files,display,screen,guac,desktop_session,wayland,audio,askpass,serial}.py "$work/wsl/"
 
 MSYS2_ARG_CONV_EXCL='*' "${python[@]}" -m venv "$(winpath "$work/venv")"
 if [[ ${python[0]} == wine ]]; then

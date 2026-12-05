@@ -275,7 +275,31 @@ The key and link stay the same across stop and start, network changes, and reins
 
 A random 256-bit identity is stored per local user. Linux's broker keeps it in a private state directory keyed by Unix UID. The desktop gateway stores it under the user's `~/.local/state/pointblank-tty` directory. Distinct derived keys handle host registration and end-to-end Noise authentication. The public room address is a hash of the registration key. The link contains a separate secret and should be shared like a password.
 
-To add independent WebRTC signaling providers, follow the [TTY peer signaling setup](https://github.com/robit-man/tty#peer-signaling-for-a-persistent-relay-key). The gateway reads `~/.config/pointblank-tty/signaling.json` at startup and uses the same persisted Relay identity for every path. Applying a provider change takes a stop and start. **Cycle Relay address** is only needed to revoke an old key.
+For independent providers, place the shared TTY registry at
+`~/.config/pointblank-tty/signaling.json` for the account that owns the Relay.
+Set `legacyRelay` to `false` after confirming that the browser and host
+have another mutually reachable route. Pass the same public provider
+registry to TTY's build-time configuration command. Run
+`cloudflared-quick-tunnelctl start --relay` after stopping the old registration.
+The existing Relay key and identity file are preserved. Relay mode itself
+uses outbound connections and needs no inbound port or Cloudflare tunnel.
+
+Native routes include NATS, MQTT, Nostr, STOMP, Centrifugo, a compatible
+WebSocket relay, and HTTPS mailbox polling. An SSE route uses HTTP polling
+on the host and streaming reception in the browser. WebRTC can use the
+existing signaling companion. Optional Pkarr publication advertises the
+configured native routes through the supplied HTTPS directories.
+`wssh` uses configured native routes and authenticates their Noise handshake
+before opening the SSH session. Install the optional `coincurve==21.0.0`
+dependency into the gateway's Python environment before enabling native
+Nostr. Other native routes use the existing Quick Tunnel dependencies.
+
+See the [shared protocol, registry schema, and migration guide](https://github.com/robit-man/tty/blob/main/docs/decentralized-transport.md)
+for browser configuration, ESP-TTY v22 wire compatibility, and operator prerequisites.
+The [browser fixture](tests/native-broker-host.py) starts a private OpenSSH
+server and a Quick Tunnel gateway. It accepts only the fixture's temporary
+SSH key and leaves the machine's normal sshd and Relay settings alone.
+
 
 Both sides connect outbound over WebSocket on HTTPS port 443. The relay routes encrypted terminal frames to the tray gateway. The gateway uses the existing verified OpenSSH connection to port 22. Relay mode can run alongside an installed copy of cloudflared for the other tray modes and starts its own transport process directly. It forwards browser terminal sessions only.
 

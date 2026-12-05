@@ -18,7 +18,7 @@ import stat
 import sys
 import termios
 import tty
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -33,6 +33,7 @@ for _directory in (_program.parent, _program.parent.parent / "libexec"):
         break
 from cloudflared_quick_tunnel_files import WINDOW
 from cloudflared_quick_tunnel_noise import MAX_PAYLOAD, SecureSocket, SecureTransportError, initiate
+from cloudflared_quick_tunnel_brokers import broker_connection, broker_routes
 
 
 SITE = "tty.pointblankllc.com"
@@ -71,11 +72,14 @@ def ask_username() -> str:
     return input(f"SSH username [{default}]: ").strip() or default
 
 
-def resolve(token: str) -> str:
+def resolve(token: str, server=f"wss://{SITE}") -> str:
     lookup = hashlib.sha256(("tty-relay-lookup-v1:" + token).encode("ascii")).hexdigest()
-    connection = http.client.HTTPSConnection(SITE, timeout=10)
+    url = urlsplit(server)
+    origin = f"https://{url.netloc}"
+    connection = http.client.HTTPSConnection(url.hostname, url.port, timeout=8)
     try:
-        connection.request("GET", "/v1/resolve", headers={"X-TTY-Lookup": lookup})
+        connection.request("GET", url.path.rstrip("/") + "/v1/resolve",
+                           headers={"X-TTY-Lookup": lookup, "Origin": origin})
         reply = connection.getresponse()
         if reply.status != 200:
             raise ValueError(f"Relay lookup returned HTTP {reply.status}. Check that Relay terminal is online.")
@@ -207,11 +211,13 @@ async def forward(terminal: SecureSocket, fd: int, location: TerminalLocation | 
 
 
 @asynccontextmanager
-async def relay_connection(psk: bytes, address: str):
+async def legacy_connection(psk: bytes, address: str | None, server=f"wss://{SITE}"):
     token = base64.urlsafe_b64encode(psk).decode("ascii").rstrip("=")
+    address = address or await asyncio.to_thread(resolve, token, server)
     admission = hashlib.sha256(("tty-relay-admission-v1:" + token).encode("ascii")).hexdigest()
     async with connect(
-        f"wss://{SITE}/v1/terminal/{address}", subprotocols=[PROTOCOL, admission], origin=f"https://{SITE}",
+        f"{server.rstrip('/')}/v1/terminal/{address}", subprotocols=[PROTOCOL, admission],
+        origin="https://" + urlsplit(server).netloc,
         compression=None, open_timeout=12, close_timeout=2, max_size=65535,
     ) as wire:
         if wire.subprotocol != PROTOCOL:
@@ -220,6 +226,63 @@ async def relay_connection(psk: bytes, address: str):
         await wire.send(message)
         incoming, outgoing = finish(await asyncio.wait_for(wire.recv(), 10))
         yield SecureSocket(wire, incoming, outgoing)
+
+
+@asynccontextmanager
+async def relay_connection(psk: bytes, address: str | None):
+    path = Path.home() / ".config/pointblank-tty/signaling.json"
+    try:
+        with path.open(encoding="utf-8") as settings:
+            config = json.loads(settings.read(65537))
+    except FileNotFoundError:
+        config = {}
+    if not isinstance(config, dict):
+        raise ValueError("Invalid TTY provider configuration.")
+    routes = broker_routes(config.get("routes", []))
+    legacy = config.get("legacyRelay", config.get("relay", True))
+    if not isinstance(legacy, bool):
+        raise ValueError("Invalid legacyRelay setting.")
+    token = base64.urlsafe_b64encode(psk).decode("ascii").rstrip("=")
+    lookup = hashlib.sha256(("tty-relay-lookup-v1:" + token).encode("ascii")).hexdigest()
+    candidates = [legacy_connection(psk, None, url) if kind == "relay" else broker_connection(kind, url, psk, lookup)
+                  for kind, url in routes]
+    if legacy:
+        candidates.append(legacy_connection(psk, address))
+    if not candidates:
+        raise ValueError("No TTY routes are configured for wssh.")
+    if len(candidates) == 1:
+        async with candidates[0] as connection:
+            yield connection
+        return
+
+    async def authenticate_route(candidate, delay):
+        await asyncio.sleep(delay)
+        async with AsyncExitStack() as stack:
+            terminal = await stack.enter_async_context(candidate)
+            return terminal, stack.pop_all()
+
+    tasks = [asyncio.create_task(authenticate_route(candidate, index * .08))
+             for index, candidate in enumerate(candidates)]
+    winner = None
+    try:
+        for result in asyncio.as_completed(tasks, timeout=18):
+            try:
+                winner = await result
+            except (InvalidTag, OSError, ValueError, WebSocketException, http.client.HTTPException):
+                continue
+            break
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*(result[1].aclose() for result in results
+                               if isinstance(result, tuple) and result is not winner), return_exceptions=True)
+    if winner is None:
+        raise OSError("Could not authenticate a TTY route.")
+    terminal, stack = winner
+    async with stack:
+        yield terminal
 
 
 def local_file(value: str) -> Path:
@@ -298,8 +361,6 @@ async def serve_uploads(path: Path, psk, address, ready, location):
 
 async def login(user: str, psk: bytes, address: str | None, expected: str | None, upload_socket: Path | None,
                 *, password=None, sudo_password="", saved=False, fingerprint_fd=None) -> None:
-    token = base64.urlsafe_b64encode(psk).decode("ascii").rstrip("=")
-    address = address or await asyncio.to_thread(resolve, token)
     location = TerminalLocation()
     reconnect_deadline = None
     verified = False

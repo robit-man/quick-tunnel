@@ -49,7 +49,7 @@ if [[ $(uname -m) == "$machine" ]]; then
 fi
 test -x usr/bin/cloudflared-quick-tunnel-indicator
 test -f etc/xdg/autostart/cloudflared-quick-tunnel-indicator.desktop
-for module in noise serial relay files display guac audio wayland relay_settings qr; do
+for module in noise serial relay brokers text_brokers http_broker pkarr files display guac audio wayland relay_settings qr; do
     test -f "usr/libexec/cloudflared_quick_tunnel_$module.py"
 done
 test -x usr/libexec/cloudflared_quick_tunnel_askpass.py

@@ -58,8 +58,7 @@ def initiate(psk: bytes):
     return public + tag, finish
 
 
-def respond(psk: bytes, message: bytes) -> tuple[bytes, AESGCM, AESGCM]:
-    # Noise rev. 34, sections 5 and 9. Both handshake payloads are empty.
+def verify_initiation(psk: bytes, message: bytes) -> tuple[bytes, bytes]:
     if not isinstance(message, bytes) or len(message) != HANDSHAKE_SIZE:
         raise ValueError("Invalid Noise handshake message")
     chain, transcript = handshake_start(psk)
@@ -69,7 +68,13 @@ def respond(psk: bytes, message: bytes) -> tuple[bytes, AESGCM, AESGCM]:
     chain, handshake_key = derive(chain, client_key, 2)
     AESGCM(handshake_key).decrypt(ZERO_NONCE, client_tag, transcript)
     transcript = sha256(transcript + client_tag).digest()
+    return chain, transcript
 
+
+def respond(psk: bytes, message: bytes) -> tuple[bytes, AESGCM, AESGCM]:
+    # Noise rev. 34, sections 5 and 9. Both handshake payloads are empty.
+    chain, transcript = verify_initiation(psk, message)
+    client_key = message[:32]
     ephemeral = X25519PrivateKey.generate()
     public = ephemeral.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
     transcript = sha256(transcript + public).digest()
@@ -85,7 +90,7 @@ class SecureTransportError(Exception):
 
 
 class SecureSocket:
-    def __init__(self, socket, incoming: AESGCM, outgoing: AESGCM) -> None:
+    def __init__(self, socket, incoming: AESGCM, outgoing: AESGCM, max_message: int = MAX_MESSAGE) -> None:
         self.socket = socket
         self.incoming = incoming
         self.outgoing = outgoing
@@ -93,10 +98,11 @@ class SecureSocket:
         self.write_sequence = 0
         self.write_lock = asyncio.Lock()
         self.request_headers = socket.request_headers
+        self.max_message = max_message
 
     async def recv(self) -> str | bytes:
         frame = await self.socket.recv()
-        if self.read_sequence >= RECORD_LIMIT or not isinstance(frame, bytes) or not 17 <= len(frame) <= MAX_MESSAGE:
+        if self.read_sequence >= RECORD_LIMIT or not isinstance(frame, bytes) or not 17 <= len(frame) <= self.max_message:
             raise SecureTransportError("Invalid Noise frame")
         try:
             body = self.incoming.decrypt(self.read_sequence.to_bytes(12, "big"), frame, None)
@@ -115,12 +121,15 @@ class SecureSocket:
 
     async def send(self, message: str | bytes) -> None:
         marker, body = (b"\x00", message.encode("utf-8")) if isinstance(message, str) else (b"\x01", message)
+        max_payload = self.max_message - 17
+        if isinstance(message, str) and len(body) > max_payload:
+            raise SecureTransportError("Oversized Noise control message")
         async with self.write_lock:
-            for pos in range(0, max(1, len(body)), MAX_PAYLOAD):
+            for pos in range(0, max(1, len(body)), max_payload):
                 if self.write_sequence >= RECORD_LIMIT:
                     raise SecureTransportError("Noise record limit reached")
                 nonce = self.write_sequence.to_bytes(12, "big")
-                frame = self.outgoing.encrypt(nonce, marker + body[pos:pos + MAX_PAYLOAD], None)
+                frame = self.outgoing.encrypt(nonce, marker + body[pos:pos + max_payload], None)
                 self.write_sequence += 1
                 await self.socket.send(frame)
 

@@ -358,6 +358,7 @@ def main() -> int:
                        creationflags=PROCESS_FLAGS, check=True, timeout=10)
         if WINDOWS:
             assert (BUNDLE / "wsl" / "cloudflared_quick_tunnel_relay.py").is_file()
+            assert (BUNDLE / "wsl" / "cloudflared_quick_tunnel_brokers.py").is_file()
             assert (BUNDLE / "wsl" / "cloudflared_quick_tunnel_files.py").is_file()
             assert (BUNDLE / "wsl" / "cloudflared_quick_tunnel_display.py").is_file()
             assert (BUNDLE / "wsl" / "cloudflared_quick_tunnel_guac.py").is_file()

@@ -15,6 +15,9 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from cloudflared_quick_tunnel_brokers import broker_routes, publish_brokers
+from cloudflared_quick_tunnel_pkarr import directory_endpoints, publish_directory, sign_routes
+
 
 TTY_SITE = "https://tty.pointblankllc.com/"
 RELAY_URL = "wss://tty-relay.pointblankllc.com"
@@ -249,14 +252,26 @@ async def publish_peer_network(port: int, identity: RelayIdentity, config_path: 
 async def publish_network(port: int, identity: RelayIdentity, *, on_ready) -> None:
     path = Path.home() / ".config" / "pointblank-tty" / "signaling.json"
     try:
-        config = json.loads(path.read_text(encoding="utf-8"))
+        with path.open(encoding="utf-8") as file:
+            config = json.loads(file.read(65537))
     except FileNotFoundError:
         config = {}
     if not isinstance(config, dict):
         raise ValueError("Invalid peer signaling configuration")
-    use_relay = config.get("relay") is not False
-    if not use_relay and not config.get("providers"):
-        raise ValueError("No peer signaling providers are configured")
+    use_relay = config.get("legacyRelay", config.get("relay", True))
+    if not isinstance(use_relay, bool):
+        raise ValueError("Invalid legacyRelay setting")
+    routes = broker_routes(config.get("routes", []))
+    websocket_relays = [url for kind, url in routes if kind == "relay"]
+    native_routes = list(dict.fromkeys(("https" if kind == "sse" else kind, url.rstrip("/") if kind in ("sse", "https") else url)
+                                       for kind, url in routes if kind != "relay"))
+    directories = directory_endpoints(config.get("directory"))
+    if directories:
+        if not routes:
+            raise ValueError("Pkarr publication requires native routes")
+        sign_routes(base64.urlsafe_b64decode(identity.token + "="), routes, 0, 0)
+    if not use_relay and not config.get("providers") and not routes:
+        raise ValueError("No transport providers are configured")
 
     announced = False
 
@@ -270,7 +285,7 @@ async def publish_network(port: int, identity: RelayIdentity, *, on_ready) -> No
         try:
             await publish_peer_network(port, identity, path, config, ready)
         except ValueError:
-            if not use_relay:
+            if not use_relay and not routes:
                 raise
 
     tasks = []
@@ -278,6 +293,12 @@ async def publish_network(port: int, identity: RelayIdentity, *, on_ready) -> No
         tasks.append(asyncio.create_task(publish_relay(port, identity, on_ready=ready)))
     if config.get("providers"):
         tasks.append(asyncio.create_task(peers()))
+    if native_routes:
+        tasks.append(asyncio.create_task(publish_brokers(port, identity, native_routes, ready)))
+    for url in websocket_relays:
+        tasks.append(asyncio.create_task(publish_relay(port, identity, on_ready=ready, relay_url=url.rstrip("/"))))
+    if directories:
+        tasks.append(asyncio.create_task(publish_directory(identity, routes, directories)))
     try:
         await asyncio.gather(*tasks)
     finally:

@@ -27,6 +27,10 @@ rm -f \
     /usr/local/libexec/cloudflared_quick_tunnel_wayland.py \
     /usr/local/bin/tty-desktop \
     /usr/local/libexec/cloudflared_quick_tunnel_relay.py \
+    /usr/local/libexec/cloudflared_quick_tunnel_brokers.py \
+    /usr/local/libexec/cloudflared_quick_tunnel_text_brokers.py \
+    /usr/local/libexec/cloudflared_quick_tunnel_http_broker.py \
+    /usr/local/libexec/cloudflared_quick_tunnel_pkarr.py \
     /usr/local/libexec/cloudflared_quick_tunnel_relay_settings.py \
     /usr/local/libexec/cloudflared_quick_tunnel_qr.py \
     /usr/local/libexec/cloudflared_quick_tunnel_noise.py \
