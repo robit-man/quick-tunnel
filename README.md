@@ -290,9 +290,10 @@ on the host and streaming reception in the browser. WebRTC can use the
 existing signaling companion. Optional Pkarr publication advertises the
 configured native routes through the supplied HTTPS directories.
 `wssh` uses configured native routes and authenticates their Noise handshake
-before opening the SSH session. Install the optional `coincurve==21.0.0`
-dependency into the gateway's Python environment before enabling native
-Nostr. Other native routes use the existing Quick Tunnel dependencies.
+before opening the SSH session. Debian and Ubuntu install libsecp256k1 for
+native Nostr signing. The macOS bundle includes coincurve. For a Windows
+gateway running inside WSL, install the distribution's libsecp256k1 package
+inside the same WSL distribution as OpenSSH.
 
 See the [shared protocol, registry schema, and migration guide](https://github.com/robit-man/tty/blob/main/docs/decentralized-transport.md)
 for browser configuration, ESP-TTY v22 wire compatibility, and operator prerequisites.

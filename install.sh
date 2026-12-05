@@ -36,6 +36,23 @@ if ! /usr/bin/python3 -I -c 'from qrcode.image.pil import PilImage' 2>/dev/null;
     /usr/bin/python3 -I -c 'from qrcode.image.pil import PilImage' || exit 1
 fi
 
+# Source upgrades also install the native Nostr signing dependency.
+if ! /usr/bin/python3 -I -c 'from coincurve import PrivateKey, PublicKeyXOnly' 2>/dev/null &&
+   ! /usr/bin/python3 -I "$project_dir/src/cloudflared_quick_tunnel_schnorr.py" 2>/dev/null; then
+    if command -v apt-get >/dev/null 2>&1; then
+        secp_packages='libsecp256k1-1 | libsecp256k1-2 | libsecp256k1-5 | libsecp256k1-6'
+        if ! env DEBIAN_FRONTEND=noninteractive apt-get satisfy -y --no-install-recommends "$secp_packages"; then
+            apt-get update &&
+                env DEBIAN_FRONTEND=noninteractive apt-get satisfy -y --no-install-recommends "$secp_packages" ||
+                echo "Nostr signing library unavailable on this system." >&2
+        fi
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y python3-coincurve || echo "Nostr signing library unavailable on this system." >&2
+    elif command -v pacman >/dev/null 2>&1; then
+        pacman -S --needed --noconfirm libsecp256k1 || echo "Nostr signing library unavailable on this system." >&2
+    fi
+fi
+
 if ! /usr/bin/python3 -I -c 'import Xlib; import gi; gi.require_version("Gst", "1.0"); from gi.repository import Gst; Gst.init(None); assert Gst.ElementFactory.find("pipewiresrc")' 2>/dev/null ||
     ! command -v pactl >/dev/null 2>&1 || ! command -v parec >/dev/null 2>&1 || ! command -v pacat >/dev/null 2>&1 ||
     ! command -v xdotool >/dev/null 2>&1 || ! command -v xclip >/dev/null 2>&1 ||
@@ -239,6 +256,7 @@ cat > "$manifest" <<'FILES'
 0644 src/cloudflared_quick_tunnel_relay.py /usr/local/libexec/cloudflared_quick_tunnel_relay.py
 0644 src/cloudflared_quick_tunnel_brokers.py /usr/local/libexec/cloudflared_quick_tunnel_brokers.py
 0644 src/cloudflared_quick_tunnel_text_brokers.py /usr/local/libexec/cloudflared_quick_tunnel_text_brokers.py
+0644 src/cloudflared_quick_tunnel_schnorr.py /usr/local/libexec/cloudflared_quick_tunnel_schnorr.py
 0644 src/cloudflared_quick_tunnel_http_broker.py /usr/local/libexec/cloudflared_quick_tunnel_http_broker.py
 0644 src/cloudflared_quick_tunnel_pkarr.py /usr/local/libexec/cloudflared_quick_tunnel_pkarr.py
 0644 src/cloudflared_quick_tunnel_relay_settings.py /usr/local/libexec/cloudflared_quick_tunnel_relay_settings.py

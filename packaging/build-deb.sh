@@ -51,7 +51,7 @@ Section: net
 Priority: optional
 Architecture: $arch
 Maintainer: robit-man <robit-man@users.noreply.github.com>
-Depends: init-system-helpers, systemd, util-linux, python3 (>= 3.10), python3-gi, python3-cryptography, python3-websockets, python3-qrcode, python3-pil, gir1.2-gtk-3.0, gir1.2-ayatanaappindicator3-0.1, gir1.2-notify-0.7, openssh-client, python3-xlib, xdotool, xclip, gir1.2-gstreamer-1.0, gstreamer1.0-plugins-base, gstreamer1.0-pipewire, libxkbcommon0, sudo
+Depends: init-system-helpers, systemd, util-linux, python3 (>= 3.10), python3-gi, python3-cryptography, python3-websockets, python3-qrcode, python3-pil, gir1.2-gtk-3.0, gir1.2-ayatanaappindicator3-0.1, gir1.2-notify-0.7, openssh-client, python3-xlib, xdotool, xclip, gir1.2-gstreamer-1.0, gstreamer1.0-plugins-base, gstreamer1.0-pipewire, libxkbcommon0, sudo, libsecp256k1-1 | libsecp256k1-2 | libsecp256k1-5 | libsecp256k1-6
 Recommends: wl-clipboard, pulseaudio-utils
 Suggests: openssh-server
 Description: Quick Tunnel tray and encrypted terminal gateway

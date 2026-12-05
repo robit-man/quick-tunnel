@@ -10,6 +10,8 @@ import json
 import secrets
 import time
 
+from cloudflared_quick_tunnel_schnorr import SystemSchnorr
+
 NOSTR_KIND = 25081
 TEXT_LIMIT = 100_000
 
@@ -147,11 +149,19 @@ class Nostr(TextBroker):
         super().__init__(socket)
         try:
             from coincurve import PrivateKey, PublicKeyXOnly
-        except ImportError as error:
-            raise ValueError("Nostr requires coincurve on the gateway") from error
-        self.signer = PrivateKey()
-        self.public_key = self.signer.public_key_xonly.format().hex()
-        self.verify_key = PublicKeyXOnly
+        except ImportError:
+            try:
+                signer = SystemSchnorr()
+            except (OSError, AttributeError) as error:
+                raise ValueError("Nostr requires libsecp256k1 or coincurve on the gateway") from error
+            self.public_key = signer.public_key.hex()
+            self.sign = signer.sign
+            self.verify_signature = signer.verify
+        else:
+            signer = PrivateKey()
+            self.public_key = signer.public_key_xonly.format().hex()
+            self.sign = signer.sign_schnorr
+            self.verify_signature = lambda key, signature, digest: PublicKeyXOnly(key).verify(signature, digest)
         self.pending = set()
         self.seen = {}
 
@@ -160,7 +170,7 @@ class Nostr(TextBroker):
                  "tags": [["t", topic]], "content": encode(body)}
         digest = nostr_digest(event)
         event["id"] = digest.hex()
-        event["sig"] = self.signer.sign_schnorr(digest).hex()
+        event["sig"] = self.sign(digest).hex()
         if len(self.pending) >= 128:
             raise ValueError("Nostr publisher acknowledgments are delayed")
         self.pending.add(event["id"])
@@ -190,8 +200,8 @@ class Nostr(TextBroker):
             return None
         try:
             digest = nostr_digest(event)
-            if (digest.hex() != id_ or not self.verify_key(bytes.fromhex(event["pubkey"])).verify(
-                    bytes.fromhex(event["sig"]), digest)):
+            if (digest.hex() != id_ or not self.verify_signature(
+                    bytes.fromhex(event["pubkey"]), bytes.fromhex(event["sig"]), digest)):
                 return None
         except (KeyError, TypeError, ValueError):
             return None

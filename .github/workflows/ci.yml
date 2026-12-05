@@ -22,6 +22,7 @@ jobs:
             desktop-file-utils \
             gir1.2-ayatanaappindicator3-0.1 \
             gir1.2-notify-0.7 \
+            libsecp256k1-1 \
             openssh-client \
             openssh-sftp-server \
             python3-cryptography \
