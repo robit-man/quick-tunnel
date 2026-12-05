@@ -310,6 +310,8 @@ Zenoh works with the same companion. Use `type: "zenoh"` with
 [Zenoh gateway setup](https://github.com/robit-man/tty/blob/main/docs/decentralized-transport.md#zenoh-signaling).
 For Matrix, use `type: "matrix"` with `wss://gateway.example/v1/matrix` and
 [Matrix gateway setup](https://github.com/robit-man/tty/blob/main/docs/decentralized-transport.md#matrix-signaling).
+For libp2p GossipSub, use `type: "libp2p"` with `wss://gateway.example/v1/libp2p`
+and the [libp2p gateway setup](https://github.com/robit-man/tty/blob/main/docs/decentralized-transport.md#libp2p-signaling).
 
 See the [shared protocol, registry schema, and migration guide](https://github.com/robit-man/tty/blob/main/docs/decentralized-transport.md)
 for browser configuration, ESP-TTY v22 wire compatibility, and operator prerequisites.
