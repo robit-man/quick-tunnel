@@ -8,6 +8,7 @@ import asyncio
 import base64
 import getpass
 import hashlib
+import hmac
 import http.client
 import json
 import os
@@ -23,6 +24,8 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from websockets.exceptions import WebSocketException
 from websockets.legacy.client import connect
 
@@ -222,10 +225,30 @@ async def legacy_connection(psk: bytes, address: str | None, server=f"wss://{SIT
     ) as wire:
         if wire.subprotocol != PROTOCOL:
             raise ValueError("The relay did not select the TTY terminal protocol.")
-        message, finish = initiate(psk)
-        await wire.send(message)
-        incoming, outgoing = finish(await asyncio.wait_for(wire.recv(), 10))
-        yield SecureSocket(wire, incoming, outgoing)
+        yield await authenticate_wire(wire, psk)
+
+
+async def authenticate_wire(wire, psk):
+    message, finish = initiate(psk)
+    await wire.send(message)
+    incoming, outgoing = finish(await asyncio.wait_for(wire.recv(), 10))
+    return SecureSocket(wire, incoming, outgoing)
+
+
+def nkn_address(psk: bytes) -> str:
+    seed = hmac.digest(psk, b"tty-nkn-host-v1", "sha256")
+    public = Ed25519PrivateKey.from_private_bytes(seed).public_key()
+    return public.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
+
+
+@asynccontextmanager
+async def nkn_connection(psk: bytes, server: str):
+    _, validated = broker_routes([{"type": "relay", "url": server}])[0]
+    async with connect(
+        f"{validated.rstrip('/')}/v1/nkn/{nkn_address(psk)}",
+        origin="https://" + urlsplit(validated).netloc, compression=None, open_timeout=12, close_timeout=2, max_size=65535,
+    ) as wire:
+        yield await authenticate_wire(wire, psk)
 
 
 @asynccontextmanager
@@ -246,6 +269,15 @@ async def relay_connection(psk: bytes, address: str | None):
     lookup = hashlib.sha256(("tty-relay-lookup-v1:" + token).encode("ascii")).hexdigest()
     candidates = [legacy_connection(psk, None, url) if kind == "relay" else broker_connection(kind, url, psk, lookup)
                   for kind, url in routes]
+    providers = config.get("providers", [])
+    if not isinstance(providers, list) or len(providers) > 12 or any(not isinstance(item, dict) for item in providers):
+        raise ValueError("Invalid TTY signaling providers.")
+    for item in providers:
+        if item.get("type") == "nkn":
+            urls = item.get("urls", [item.get("url")])
+            if not isinstance(urls, list) or not 1 <= len(urls) <= 8:
+                raise ValueError("Invalid NKN gateways.")
+            candidates.extend(nkn_connection(psk, url) for url in urls)
     if legacy:
         candidates.append(legacy_connection(psk, address))
     if not candidates:

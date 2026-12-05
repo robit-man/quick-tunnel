@@ -14,6 +14,10 @@ from websockets.exceptions import WebSocketException
 
 
 class WsshArgumentsTests(unittest.TestCase):
+    def test_nkn_address_matches_browser_capability(self):
+        self.assertEqual(wssh.nkn_address(bytes(range(32))),
+                         "17ae87a05c3315303093e505a4669c05bf18e0356cab68a62444dad6e13ba896")
+
     def setUp(self):
         self.key = "1a" * 32
 

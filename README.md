@@ -295,6 +295,11 @@ native Nostr signing. The macOS bundle includes coincurve. For a Windows
 gateway running inside WSL, install the distribution's libsecp256k1 package
 inside the same WSL distribution as OpenSSH.
 
+The `nkn` provider uses the TTY Node companion on the host. The browser and
+`wssh` connect through one of the configured TLS WebSocket gateways, and
+Noise authenticates the terminal connection end to end. See
+[NKN gateway setup](https://github.com/robit-man/tty/blob/main/docs/decentralized-transport.md#nkn-gateway).
+
 See the [shared protocol, registry schema, and migration guide](https://github.com/robit-man/tty/blob/main/docs/decentralized-transport.md)
 for browser configuration, ESP-TTY v22 wire compatibility, and operator prerequisites.
 The [browser fixture](tests/native-broker-host.py) starts a private OpenSSH
