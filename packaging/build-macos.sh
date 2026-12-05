@@ -15,7 +15,16 @@ case $("$python" -c 'import platform; print(platform.system(), platform.machine(
 esac
 
 work=$(mktemp -d)
-trap 'rm -rf -- "$work"' EXIT
+work=$(cd -P "$work" && pwd)
+image_mount="$work/mounted"
+image_attached=false
+cleanup() {
+    if [[ "$image_attached" == true ]]; then
+        hdiutil detach -quiet "$image_mount" || return
+    fi
+    rm -rf -- "$work"
+}
+trap cleanup EXIT
 "$python" -m venv "$work/venv"
 venv_python="$work/venv/bin/python"
 "$venv_python" -m pip install -r packaging/desktop-requirements.txt
@@ -43,7 +52,7 @@ codesign --force --deep --sign - "$app"
 codesign --verify --deep --strict "$app"
 "$app/Contents/MacOS/QuickTunnelTray" --self-test
 
-mkdir -p "$work/package-root/Applications" "$work/disk" "$work/scripts"
+mkdir -p "$work/package-root/Applications" "$work/scripts"
 mv "$app" "$work/package-root/Applications/Cloudflare Quick Tunnel Tray.app"
 install -m 755 packaging/macos-scripts/postinstall "$work/scripts/postinstall"
 package="$work/quick-tunnel-macos-$arch.pkg"
@@ -52,10 +61,18 @@ pkgbuild --root "$work/package-root" --install-location / --scripts "$work/scrip
     --identifier com.robitman.quicktunneltray.installer --version "$version" "$package"
 pkgutil --expand "$package" "$work/expanded"
 cmp packaging/macos-scripts/postinstall "$work/expanded/Scripts/postinstall"
-cp "$package" "$work/disk/Install Quick Tunnel.pkg"
-# Reserve room for the image filesystem in addition to the installer payload.
+# Populate a writable HFS+ volume before compressing it for distribution.
 package_bytes=$(stat -f %z "$package")
-image_mib=$(( (package_bytes + 1048575) / 1048576 + 16 ))
-hdiutil create -size "${image_mib}m" -volname 'Quick Tunnel' -srcfolder "$work/disk" -format UDZO "$image"
+image_mib=$(( (package_bytes + 1048575) / 1048576 + 32 ))
+writable_image="$work/installer.dmg"
+mkdir "$image_mount"
+hdiutil create -size "${image_mib}m" -volname 'Quick Tunnel' -fs HFS+ -format UDRW "$writable_image"
+hdiutil attach -nobrowse -mountpoint "$image_mount" "$writable_image"
+image_attached=true
+cp "$package" "$image_mount/Install Quick Tunnel.pkg"
+cmp "$package" "$image_mount/Install Quick Tunnel.pkg"
+hdiutil detach "$image_mount"
+image_attached=false
+hdiutil convert "$writable_image" -format UDZO -o "$image"
 hdiutil verify "$image"
 mv "$package" "$image" "$output/"
