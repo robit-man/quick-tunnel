@@ -21,6 +21,8 @@ class Http:
             try:
                 connection.request(method, path, body=body, headers={"Content-Type": "application/octet-stream"})
                 response = connection.getresponse()
+                if method == "POST" and response.status == 429:
+                    return None
                 if response.status != 200 or response.length is None or not 0 <= response.length <= 65568:
                     raise ValueError("TTY mailbox refused the request")
                 return response.read()
@@ -29,7 +31,12 @@ class Http:
             finally:
                 connection.close()
 
-        return await asyncio.to_thread(exchange)
+        async with asyncio.timeout(4):
+            while True:
+                result = await asyncio.to_thread(exchange)
+                if result is not None:
+                    return result
+                await asyncio.sleep(.1)
 
     async def ping(self):
         # Polls use a bounded, verified TLS request. A failed poll closes the route.
@@ -61,4 +68,5 @@ class Http:
             for packet, (name, _) in zip(frames, self.entries.values()):
                 if packet:
                     yield name, packet
-            await asyncio.sleep(.3)
+            if not any(frames):
+                await asyncio.sleep(.3)
