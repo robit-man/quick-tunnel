@@ -300,6 +300,12 @@ The `nkn` provider uses the TTY Node companion on the host. The browser and
 Noise authenticates the terminal connection end to end. See
 [NKN gateway setup](https://github.com/robit-man/tty/blob/main/docs/decentralized-transport.md#nkn-gateway).
 
+The TTY Node companion also supports Waku Relay for WebRTC signaling. Set
+`{"type":"waku","urls":["wss://gateway.example/v1/waku"]}` in `providers`
+and use a current TTY checkout for the companion. The browser and host can use
+gateways on different Waku nodes in the same shard. See
+[Waku gateway setup](https://github.com/robit-man/tty/blob/main/docs/decentralized-transport.md#waku-signaling).
+
 See the [shared protocol, registry schema, and migration guide](https://github.com/robit-man/tty/blob/main/docs/decentralized-transport.md)
 for browser configuration, ESP-TTY v22 wire compatibility, and operator prerequisites.
 The [browser fixture](tests/native-broker-host.py) starts a private OpenSSH

@@ -6,6 +6,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -18,6 +19,8 @@ from cloudflared_quick_tunnel_relay import encode_relay_key, load_identity, publ
 
 
 async def main(directory):
+    task = asyncio.current_task()
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
     user = getpass.getuser()
     identity = load_identity(directory / "identity")
     (directory / "relay-key").write_text(encode_relay_key(identity.token))
@@ -64,11 +67,15 @@ ForceCommand /bin/sh -c 'printf "NATIVE_BROKER_SSH_READY\\n"; while IFS= read -r
         wrapper.chmod(0o700)
         home = directory / "home"
         (home / ".config/pointblank-tty").mkdir(parents=True, exist_ok=True)
-        discovery = directory / "directory.json"
-        (home / ".config/pointblank-tty/signaling.json").write_text(json.dumps({
-            "legacyRelay": False, "routes": json.loads((directory / "routes.json").read_text()),
-            **({"directory": json.loads(discovery.read_text())} if discovery.exists() else {}),
-        }))
+        registry = directory / "registry.json"
+        if registry.exists():
+            signaling = json.loads(registry.read_text())
+        else:
+            signaling = {"legacyRelay": False, "routes": json.loads((directory / "routes.json").read_text())}
+            discovery = directory / "directory.json"
+            if discovery.exists():
+                signaling["directory"] = json.loads(discovery.read_text())
+        (home / ".config/pointblank-tty/signaling.json").write_text(json.dumps(signaling))
         with patch.object(gateway, "SSH", str(wrapper)), patch.object(gateway, "QTTY", "/dev/null"), \
                 patch.object(gateway, "stage_host_keys", return_value=known), \
                 patch.object(gateway, "stage_identity", return_value=directory / "client-key"), \
@@ -82,4 +89,7 @@ ForceCommand /bin/sh -c 'printf "NATIVE_BROKER_SSH_READY\\n"; while IFS= read -r
 
 if __name__ == "__main__":
     os.umask(0o077)
-    asyncio.run(main(Path(sys.argv[1]).resolve()))
+    try:
+        asyncio.run(main(Path(sys.argv[1]).resolve()))
+    except asyncio.CancelledError:
+        pass
