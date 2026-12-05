@@ -26,6 +26,9 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.23.0'
       - name: Build and verify Debian installers
         env:
           GH_TOKEN: ${{ github.token }}
@@ -50,6 +53,9 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.23.0'
       - name: Build and verify macOS installers
         env:
           GH_TOKEN: ${{ github.token }}
@@ -70,6 +76,9 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.23.0'
       - name: Build and verify Windows installer
         shell: pwsh
         env:

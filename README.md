@@ -284,6 +284,10 @@ registry to TTY's build-time configuration command. Run
 The existing Relay key and identity file are preserved. Relay mode itself
 uses outbound connections and needs no inbound port or Cloudflare tunnel.
 
+Quick Tunnel installers include the WebRTC signaling companion and its pinned
+Node.js runtime. Configure approved provider endpoints in the registry above.
+The Windows installer includes the Linux runtime used by its WSL gateway.
+
 Native routes include NATS, MQTT, Nostr, STOMP, Centrifugo, a compatible
 WebSocket relay, and HTTPS mailbox polling. An SSE route uses HTTP polling
 on the host and streaming reception in the browser. WebRTC can use the
@@ -300,10 +304,9 @@ The `nkn` provider uses the TTY Node companion on the host. The browser and
 Noise authenticates the terminal connection end to end. See
 [NKN gateway setup](https://github.com/robit-man/tty/blob/main/docs/decentralized-transport.md#nkn-gateway).
 
-The TTY Node companion also supports Waku Relay for WebRTC signaling. Set
+The TTY companion also supports Waku Relay for WebRTC signaling. Set
 `{"type":"waku","urls":["wss://gateway.example/v1/waku"]}` in `providers`
-and use a current TTY checkout for the companion. The browser and host can use
-gateways on different Waku nodes in the same shard. See
+to use gateways on Waku nodes in the same shard. See
 [Waku gateway setup](https://github.com/robit-man/tty/blob/main/docs/decentralized-transport.md#waku-signaling).
 Zenoh works with the same companion. Use `type: "zenoh"` with
 `wss://gateway.example/v1/zenoh` and the
@@ -314,11 +317,11 @@ For libp2p GossipSub, use `type: "libp2p"` with `wss://gateway.example/v1/libp2p
 and the [libp2p gateway setup](https://github.com/robit-man/tty/blob/main/docs/decentralized-transport.md#libp2p-signaling).
 
 `wssh` and the `qtty` Remote tab use WebRTC providers from
-`~/.config/pointblank-tty/signaling.json`. Set the absolute `node` and
-`companion` paths on the client as well as the host. Use a current TTY checkout
-with `tty-peer-client.mjs` alongside `tty-peer-host.mjs`. The helper carries
-Noise records over the selected WebRTC connection. SSH authentication and host
-fingerprint checks remain in `wssh`.
+`~/.config/pointblank-tty/signaling.json`. The helper carries Noise records over
+the selected WebRTC connection. SSH authentication and host fingerprint checks
+stay in `wssh`. Source installs and custom environments can set absolute
+`node` and `companion` paths, with `tty-peer-client.mjs` alongside
+`tty-peer-host.mjs`.
 
 See the [shared protocol, registry schema, and migration guide](https://github.com/robit-man/tty/blob/main/docs/decentralized-transport.md)
 for browser configuration, ESP-TTY v22 wire compatibility, and operator prerequisites.
@@ -472,8 +475,9 @@ Cloudflare Tunnel instead of a Quick Tunnel.
 ## Releases
 
 From a checkout of the release tag, run the same packaging scripts used by CI.
-Each installer includes a checksum-pinned `cloudflared` binary. Sign in to the
-GitHub CLI (`gh auth login`) before building so the scripts can fetch it.
+Each installer includes checksum-pinned `cloudflared` and Node.js binaries.
+Use Node.js 24 and npm on the build machine. Sign in to the GitHub CLI
+(`gh auth login`) before building so the scripts can fetch `cloudflared`.
 To rebuild v2.12.3, use the packaging scripts from `main` with the tagged app
 source. The standalone build commands were added after that tag.
 

@@ -6,6 +6,7 @@ arch=$2
 cloudflared=$3
 output=$4
 wssh_ui=${5:-}
+peer_runtime=${6:-}
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/DEBIAN" "$output"
@@ -40,6 +41,10 @@ install -Dm644 README.md "$stage/usr/share/doc/quick-tunnel/README.md"
 if [[ -n "$wssh_ui" ]]; then
     install -Dm755 "$wssh_ui/wssh-ui" "$stage/usr/libexec/wssh-ui"
     install -Dm644 -t "$stage/usr/share/doc/quick-tunnel/wssh" "$wssh_ui"/licenses/*
+fi
+if [[ -n "$peer_runtime" ]]; then
+    mkdir -p "$stage/usr/libexec/tty-peer"
+    cp -a "$peer_runtime/." "$stage/usr/libexec/tty-peer/"
 fi
 cat > "$stage/DEBIAN/control" <<CONTROL
 Package: quick-tunnel

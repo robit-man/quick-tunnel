@@ -11,6 +11,7 @@ import os
 import re
 import secrets
 import stat
+import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -210,11 +211,25 @@ async def publish_relay(port: int, identity: RelayIdentity, *, on_ready, relay_u
         delay = min(15, delay * 2)
 
 
-async def publish_peer_network(port: int, identity: RelayIdentity, config_path: Path, config: dict, on_ready) -> None:
-    node = config.get("node", "/usr/bin/node")
-    companion = config.get("companion")
+def peer_runtime(config: dict) -> tuple[str, Path]:
+    installed = Path(getattr(sys, "_MEIPASS", Path(__file__).parent)).resolve() / "tty-peer"
+    if "companion" in config:
+        default_node = "/usr/bin/node"
+        companion = config["companion"]
+    else:
+        default_node = str(installed / "node")
+        packaged = installed / "tty-peer-host.mjs"
+        if not packaged.is_file() or ("node" not in config and not os.access(default_node, os.X_OK)):
+            raise ValueError("Install a Quick Tunnel package with the peer runtime or configure a companion path.")
+        companion = str(packaged)
+    node = config.get("node", default_node)
     if not all(isinstance(path, str) and os.path.isabs(path) for path in (node, companion)):
         raise ValueError("Peer signaling requires absolute node and companion paths")
+    return node, Path(companion)
+
+
+async def publish_peer_network(port: int, identity: RelayIdentity, config_path: Path, config: dict, on_ready) -> None:
+    node, companion = peer_runtime(config)
     request = json.dumps({
         "port": port, "token": identity.token, "configFile": str(config_path),
         "signingSeed": identity.peer_signing_seed.hex(),

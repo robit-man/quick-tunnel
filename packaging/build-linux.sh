@@ -26,12 +26,13 @@ if ! command -v bun >/dev/null || [[ $(bun --version) != 1.4.5 ]]; then
     export PATH="$work/bun/node_modules/@oven/bun-linux-$bun_arch/bin:$PATH"
 fi
 bash packaging/fetch-cloudflared.sh "cloudflared-linux-$arch" "$work"
+bash packaging/build-peer-runtime.sh "linux-$arch" "$work/tty-peer"
 bash packaging/build-wssh.sh "$work/wssh" "$arch"
 if [[ $(uname -m) == "$machine" ]]; then
     python3 tests/wssh-workspace-live.py "$work/wssh/wssh-ui"
     python3 tests/qtty-workspace-live.py "$work/wssh/wssh-ui"
 fi
-bash packaging/build-deb.sh "$version" "$arch" "$work/cloudflared-linux-$arch" "$output" "$work/wssh"
+bash packaging/build-deb.sh "$version" "$arch" "$work/cloudflared-linux-$arch" "$output" "$work/wssh" "$work/tty-peer"
 
 package="$output/quick-tunnel-$arch.deb"
 test "$(dpkg-deb -f "$package" Package)" = quick-tunnel
@@ -40,13 +41,16 @@ test "$(dpkg-deb -f "$package" Architecture)" = "$arch"
 test "$(dpkg-deb -f "$output/quick-tunnel-linux-$arch.deb" Package)" = cloudflared-quick-tunnel-tray
 dpkg-deb --extract "$package" "$work/package"
 cd "$work/package"
-for binary in usr/libexec/{wssh-ui,cloudflared-quick-tunnel-cloudflared}; do
+for binary in usr/libexec/{wssh-ui,cloudflared-quick-tunnel-cloudflared,tty-peer/node}; do
     test -x "$binary"
     LC_ALL=C readelf -h "$binary" | grep -F "$elf"
 done
 if [[ $(uname -m) == "$machine" ]]; then
     usr/libexec/cloudflared-quick-tunnel-cloudflared --version
+    usr/libexec/tty-peer/node --jitless --version
 fi
+test -s usr/libexec/tty-peer/tty-peer-host.mjs
+test -s usr/libexec/tty-peer/tty-peer-client.mjs
 test -x usr/bin/cloudflared-quick-tunnel-indicator
 test -f etc/xdg/autostart/cloudflared-quick-tunnel-indicator.desktop
 for module in noise serial relay brokers text_brokers schnorr http_broker pkarr files display guac audio wayland relay_settings qr; do

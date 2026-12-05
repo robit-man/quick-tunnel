@@ -26,6 +26,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 bash packaging/fetch-cloudflared.sh cloudflared-windows-amd64.exe "$work/vendor"
 bash packaging/fetch-cloudflared.sh cloudflared-linux-amd64 "$work/wsl"
+bash packaging/build-peer-runtime.sh linux-amd64 "$work/wsl/tty-peer"
 mv "$work/vendor/cloudflared-windows-amd64.exe" "$work/vendor/cloudflared.exe"
 mv "$work/wsl/cloudflared-linux-amd64" "$work/wsl/cloudflared"
 cp src/cloudflared_quick_tunnel_{gateway,terminal,noise,relay,brokers,text_brokers,schnorr,http_broker,pkarr,files,display,screen,guac,desktop_session,wayland,audio,askpass,serial}.py "$work/wsl/"

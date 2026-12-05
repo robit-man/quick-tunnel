@@ -356,7 +356,12 @@ def main() -> int:
     if sys.argv[1:] == ["--self-test"]:
         subprocess.run([*desktop_launcher(), "--test-relay-qr"], input=b"0" * 64,
                        creationflags=PROCESS_FLAGS, check=True, timeout=10)
+        peer = (BUNDLE / "wsl" if WINDOWS else BUNDLE) / "tty-peer"
+        assert (peer / "tty-peer-host.mjs").is_file()
+        assert (peer / "tty-peer-client.mjs").is_file()
         if WINDOWS:
+            with (peer / "node").open("rb") as node:
+                assert node.read(4) == b"\x7fELF"
             assert (BUNDLE / "wsl" / "cloudflared_quick_tunnel_relay.py").is_file()
             assert (BUNDLE / "wsl" / "cloudflared_quick_tunnel_brokers.py").is_file()
             assert (BUNDLE / "wsl" / "cloudflared_quick_tunnel_files.py").is_file()
@@ -373,6 +378,7 @@ def main() -> int:
 
             assert callable(respond) and callable(publish_relay)
             assert callable(desktop_provider)
+            subprocess.run([str(peer / "node"), "--jitless", "--version"], check=True, timeout=10)
             assert browser_command(relay=True)[-1] == "--relay-desktop"
             serial = subprocess.run([*desktop_launcher(), "--tty-serial"], input=b"",
                                     stdout=subprocess.PIPE, check=True, timeout=10)

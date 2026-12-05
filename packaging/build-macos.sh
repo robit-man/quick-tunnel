@@ -21,11 +21,18 @@ venv_python="$work/venv/bin/python"
 "$venv_python" -m pip install -r packaging/desktop-requirements.txt
 bash packaging/fetch-cloudflared.sh "cloudflared-darwin-$arch.tgz" "$work/vendor"
 tar -xzf "$work/vendor/cloudflared-darwin-$arch.tgz" -C "$work/vendor"
+bash packaging/build-peer-runtime.sh "darwin-$arch" "$work/tty-peer"
+peer_files=(--add-binary "$work/tty-peer/node:tty-peer")
+for file in "$work/tty-peer/"*; do
+    if [[ "$file" != "$work/tty-peer/node" ]]; then
+        peer_files+=(--add-data "$file:tty-peer")
+    fi
+done
 "$venv_python" -m PyInstaller --noconfirm --windowed --name QuickTunnelTray \
     --workpath "$work/build" --distpath "$work/dist" --specpath "$work" \
     --hidden-import pystray._darwin --osx-bundle-identifier com.robitman.quicktunneltray \
     --add-binary "$work/vendor/cloudflared:." --add-data "$work/vendor/cloudflared-LICENSE:." \
-    --add-data "$PWD/LICENSE:." "$PWD/src/cloudflared_quick_tunnel_desktop.py"
+    "${peer_files[@]}" --add-data "$PWD/LICENSE:." "$PWD/src/cloudflared_quick_tunnel_desktop.py"
 app="$work/dist/QuickTunnelTray.app"
 plist="$app/Contents/Info.plist"
 plutil -insert LSUIElement -bool YES "$plist"

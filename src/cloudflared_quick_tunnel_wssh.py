@@ -37,6 +37,7 @@ for _directory in (_program.parent, _program.parent.parent / "libexec"):
 from cloudflared_quick_tunnel_files import WINDOW
 from cloudflared_quick_tunnel_noise import MAX_PAYLOAD, SecureSocket, SecureTransportError, initiate
 from cloudflared_quick_tunnel_brokers import broker_connection, broker_routes
+from cloudflared_quick_tunnel_relay import peer_runtime
 
 
 SITE = "tty.pointblankllc.com"
@@ -279,11 +280,8 @@ class PeerPipe:
 
 @asynccontextmanager
 async def peer_connection(psk: bytes, path: Path, config: dict, provider: str):
-    node = config.get("node", "/usr/bin/node")
-    companion = config.get("companion")
-    if not all(isinstance(value, str) and os.path.isabs(value) for value in (node, companion)):
-        raise ValueError("WebRTC signaling requires absolute node and companion paths.")
-    peer_client = Path(companion).with_name("tty-peer-client.mjs")
+    node, companion = peer_runtime(config)
+    peer_client = companion.with_name("tty-peer-client.mjs")
     setup = json.dumps({"configFile": str(path), "type": provider,
                         "token": base64.urlsafe_b64encode(psk).decode("ascii").rstrip("=")}).encode()
     if len(setup) > 8192:

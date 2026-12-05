@@ -17,13 +17,30 @@ from websockets.legacy.client import connect
 
 from test_gateway import NoiseClient, gateway, reference_initiator
 from cloudflared_quick_tunnel_qr import relay_qr_png
-from cloudflared_quick_tunnel_relay import encode_relay_key, load_identity, publish_relay
+from cloudflared_quick_tunnel_relay import encode_relay_key, load_identity, peer_runtime, publish_relay
 
 RELAY = os.environ.get("TTY_RELAY_TEST_URL")
 ORIGIN = "https://tty.pointblankllc.com"
 
 
 class RelayIdentityTests(unittest.TestCase):
+    def test_peer_runtime_uses_installed_files_and_keeps_explicit_overrides(self):
+        with tempfile.TemporaryDirectory() as directory, patch("sys._MEIPASS", directory, create=True):
+            with self.assertRaises(ValueError):
+                peer_runtime({})
+            runtime = Path(directory) / "tty-peer"
+            runtime.mkdir()
+            companion = runtime / "tty-peer-host.mjs"
+            companion.touch()
+            loader = runtime / "node"
+            loader.touch(mode=0o755)
+            self.assertEqual(peer_runtime({}), (str(loader), companion))
+            override = "/opt/tty/tty-peer-host.mjs"
+            self.assertEqual(peer_runtime({"companion": override}), ("/usr/bin/node", Path(override)))
+            self.assertEqual(peer_runtime({"node": "/opt/node", "companion": override}), ("/opt/node", Path(override)))
+            with self.assertRaises(ValueError):
+                peer_runtime({"node": "node", "companion": override})
+
     def test_relay_qr_accepts_only_a_raw_key(self):
         with tempfile.TemporaryDirectory() as directory:
             identity = load_identity(Path(directory) / "identity")
