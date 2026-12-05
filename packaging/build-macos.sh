@@ -66,7 +66,7 @@ package_bytes=$(stat -f %z "$package")
 image_mib=$(( (package_bytes + 1048575) / 1048576 + 32 ))
 writable_image="$work/installer.dmg"
 mkdir "$image_mount"
-hdiutil create -size "${image_mib}m" -volname 'Quick Tunnel' -fs HFS+ -format UDRW "$writable_image"
+hdiutil create -size "${image_mib}m" -volname 'Quick Tunnel' -fs HFS+ "$writable_image"
 hdiutil attach -nobrowse -mountpoint "$image_mount" "$writable_image"
 image_attached=true
 cp "$package" "$image_mount/Install Quick Tunnel.pkg"
