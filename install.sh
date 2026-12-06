@@ -283,8 +283,10 @@ FILES
 if [ ! -x /usr/local/libexec/tty-peer/node ] && command -v dpkg-deb >/dev/null 2>&1; then
     if /usr/bin/python3 -I "$project_dir/src/cloudflared_quick_tunnel_update.py" --stage-peer-runtime "$stage/peer"; then
         for file in "$stage/peer/"*; do
-            mode=0644
-            if [ -x "$file" ]; then mode=0755; fi
+            case "${file##*/}" in
+                node) mode=0755 ;;
+                *) mode=0644 ;;
+            esac
             printf '%s %s /usr/local/libexec/tty-peer/%s\n' "$mode" "$file" "${file##*/}" >> "$manifest"
         done
     else
