@@ -211,8 +211,31 @@ async def publish_relay(port: int, identity: RelayIdentity, *, on_ready, relay_u
         delay = min(15, delay * 2)
 
 
+def peer_directory() -> Path:
+    return Path(getattr(sys, "_MEIPASS", Path(__file__).parent)).resolve() / "tty-peer"
+
+
+def signaling_config() -> tuple[Path, dict]:
+    path = Path.home() / ".config" / "pointblank-tty" / "signaling.json"
+    runtime = peer_directory()
+    defaults = runtime.parent / "signaling-defaults.json"
+    paths = [path]
+    if (runtime / "tty-peer-host.mjs").is_file() and os.access(runtime / "node", os.X_OK):
+        paths.append(defaults)
+    for candidate in paths:
+        try:
+            with candidate.open(encoding="utf-8") as file:
+                config = json.loads(file.read(65537))
+        except FileNotFoundError:
+            continue
+        if not isinstance(config, dict):
+            raise ValueError("Invalid peer signaling configuration")
+        return candidate, config
+    return path, {}
+
+
 def peer_runtime(config: dict) -> tuple[str, Path]:
-    installed = Path(getattr(sys, "_MEIPASS", Path(__file__).parent)).resolve() / "tty-peer"
+    installed = peer_directory()
     if "companion" in config:
         default_node = "/usr/bin/node"
         companion = config["companion"]
@@ -265,14 +288,7 @@ async def publish_peer_network(port: int, identity: RelayIdentity, config_path: 
 
 
 async def publish_network(port: int, identity: RelayIdentity, *, on_ready) -> None:
-    path = Path.home() / ".config" / "pointblank-tty" / "signaling.json"
-    try:
-        with path.open(encoding="utf-8") as file:
-            config = json.loads(file.read(65537))
-    except FileNotFoundError:
-        config = {}
-    if not isinstance(config, dict):
-        raise ValueError("Invalid peer signaling configuration")
+    path, config = signaling_config()
     use_relay = config.get("legacyRelay", config.get("relay", True))
     if not isinstance(use_relay, bool):
         raise ValueError("Invalid legacyRelay setting")

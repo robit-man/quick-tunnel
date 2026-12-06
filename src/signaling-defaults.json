@@ -1,0 +1,8 @@
+{
+  "legacyRelay": true,
+  "iceServers": [{"urls": ["stun:stun.l.google.com:19302", "stun:stun.cloudflare.com:3478"]}],
+  "providers": [
+    {"type": "nostr", "urls": ["wss://bucket.coracle.social/", "wss://relay.nostr.net/", "wss://relay.ditto.pub/"]},
+    {"type": "torrent", "urls": ["wss://tracker.webtorrent.dev/", "wss://tracker.openwebtorrent.com/"]}
+  ]
+}

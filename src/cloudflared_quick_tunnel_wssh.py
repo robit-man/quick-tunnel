@@ -37,7 +37,7 @@ for _directory in (_program.parent, _program.parent.parent / "libexec"):
 from cloudflared_quick_tunnel_files import WINDOW
 from cloudflared_quick_tunnel_noise import MAX_PAYLOAD, SecureSocket, SecureTransportError, initiate
 from cloudflared_quick_tunnel_brokers import broker_connection, broker_routes
-from cloudflared_quick_tunnel_relay import peer_runtime
+from cloudflared_quick_tunnel_relay import peer_runtime, signaling_config
 
 
 SITE = "tty.pointblankllc.com"
@@ -309,14 +309,7 @@ async def peer_connection(psk: bytes, path: Path, config: dict, provider: str):
 
 @asynccontextmanager
 async def relay_connection(psk: bytes, address: str | None):
-    path = Path.home() / ".config/pointblank-tty/signaling.json"
-    try:
-        with path.open(encoding="utf-8") as settings:
-            config = json.loads(settings.read(65537))
-    except FileNotFoundError:
-        config = {}
-    if not isinstance(config, dict):
-        raise ValueError("Invalid TTY provider configuration.")
+    path, config = signaling_config()
     routes = broker_routes(config.get("routes", []))
     legacy = config.get("legacyRelay", config.get("relay", True))
     if not isinstance(legacy, bool):

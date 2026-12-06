@@ -357,6 +357,7 @@ def main() -> int:
         subprocess.run([*desktop_launcher(), "--test-relay-qr"], input=b"0" * 64,
                        creationflags=PROCESS_FLAGS, check=True, timeout=10)
         peer = (BUNDLE / "wsl" if WINDOWS else BUNDLE) / "tty-peer"
+        assert (peer.parent / "signaling-defaults.json").is_file()
         assert (peer / "tty-peer-host.mjs").is_file()
         assert (peer / "tty-peer-client.mjs").is_file()
         if WINDOWS:

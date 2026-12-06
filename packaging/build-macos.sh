@@ -41,6 +41,7 @@ done
     --workpath "$work/build" --distpath "$work/dist" --specpath "$work" \
     --hidden-import pystray._darwin --osx-bundle-identifier com.robitman.quicktunneltray \
     --add-binary "$work/vendor/cloudflared:." --add-data "$work/vendor/cloudflared-LICENSE:." \
+    --add-data "$PWD/src/signaling-defaults.json:." \
     "${peer_files[@]}" --add-data "$PWD/LICENSE:." "$PWD/src/cloudflared_quick_tunnel_desktop.py"
 app="$work/dist/QuickTunnelTray.app"
 plist="$app/Contents/Info.plist"

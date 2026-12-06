@@ -285,7 +285,10 @@ The existing Relay key and identity file are preserved. Relay mode itself
 uses outbound connections and needs no inbound port or Cloudflare tunnel.
 
 Quick Tunnel installers include the WebRTC signaling companion and its pinned
-Node.js runtime. Configure approved provider endpoints in the registry above.
+Node.js runtime. Fresh packaged installs use the included Nostr relays and
+WebTorrent trackers for WebRTC signaling alongside TTY Relay. The session runs
+over an encrypted WebRTC data channel when a peer route wins. A local
+`signaling.json` overrides the defaults, including the choice of providers.
 The Windows installer includes the Linux runtime used by its WSL gateway.
 
 Native routes include NATS, MQTT, Nostr, STOMP, Centrifugo, a compatible

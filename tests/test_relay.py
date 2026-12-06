@@ -17,13 +17,31 @@ from websockets.legacy.client import connect
 
 from test_gateway import NoiseClient, gateway, reference_initiator
 from cloudflared_quick_tunnel_qr import relay_qr_png
-from cloudflared_quick_tunnel_relay import encode_relay_key, load_identity, peer_runtime, publish_relay
+from cloudflared_quick_tunnel_relay import encode_relay_key, load_identity, peer_runtime, publish_relay, signaling_config
 
 RELAY = os.environ.get("TTY_RELAY_TEST_URL")
 ORIGIN = "https://tty.pointblankllc.com"
 
 
 class RelayIdentityTests(unittest.TestCase):
+    def test_installed_providers_are_the_default_and_user_config_takes_precedence(self):
+        with tempfile.TemporaryDirectory() as directory, patch("sys._MEIPASS", directory, create=True):
+            home = Path(directory) / "home"
+            override = home / ".config/pointblank-tty/signaling.json"
+            defaults = Path(directory) / "signaling-defaults.json"
+            config = {"providers": [{"type": "nostr", "urls": ["wss://relay.example/"]}]}
+            defaults.write_text(json.dumps(config))
+            with patch.object(Path, "home", return_value=home):
+                self.assertEqual(signaling_config(), (override, {}))
+                runtime = Path(directory) / "tty-peer"
+                runtime.mkdir()
+                (runtime / "node").touch(mode=0o755)
+                (runtime / "tty-peer-host.mjs").touch()
+                self.assertEqual(signaling_config(), (defaults, config))
+                override.parent.mkdir(parents=True)
+                override.write_text("{}")
+                self.assertEqual(signaling_config(), (override, {}))
+
     def test_peer_runtime_uses_installed_files_and_keeps_explicit_overrides(self):
         with tempfile.TemporaryDirectory() as directory, patch("sys._MEIPASS", directory, create=True):
             with self.assertRaises(ValueError):

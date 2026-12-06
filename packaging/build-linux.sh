@@ -51,6 +51,7 @@ if [[ $(uname -m) == "$machine" ]]; then
 fi
 test -s usr/libexec/tty-peer/tty-peer-host.mjs
 test -s usr/libexec/tty-peer/tty-peer-client.mjs
+cmp usr/libexec/signaling-defaults.json "$OLDPWD/src/signaling-defaults.json"
 test -x usr/bin/cloudflared-quick-tunnel-indicator
 test -f etc/xdg/autostart/cloudflared-quick-tunnel-indicator.desktop
 for module in noise serial relay brokers text_brokers schnorr http_broker pkarr files display guac audio wayland relay_settings qr; do
