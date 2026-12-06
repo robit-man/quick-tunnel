@@ -51,7 +51,8 @@ def migrate(root, paths):
         original = root / path
         if original.is_symlink() and path.is_relative_to("etc/systemd") and os.readlink(original) == "/dev/null":
             continue
-        if not (original.is_file() or original.is_symlink()):
+        peer_directory = path == Path("usr/local/libexec/tty-peer") and original.is_dir()
+        if not (original.is_file() or original.is_symlink() or peer_directory):
             continue
         saved = backup / path
         saved.parent.mkdir(parents=True, exist_ok=True)

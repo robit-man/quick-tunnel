@@ -285,11 +285,13 @@ The existing Relay key and identity file are preserved. Relay mode itself
 uses outbound connections and needs no inbound port or Cloudflare tunnel.
 
 Quick Tunnel installers include the WebRTC signaling companion and its pinned
-Node.js runtime. Fresh packaged installs use the included Nostr relays and
-WebTorrent trackers for WebRTC signaling alongside TTY Relay. The session runs
+Node.js runtime. Nostr and WebTorrent provide independent WebRTC signaling.
+NATS, Waku, Zenoh, Matrix and libp2p gateways use the existing public TTY
+ingress. TTY Relay remains available alongside those routes. The session runs
 over an encrypted WebRTC data channel when a peer route wins. A local
 `signaling.json` overrides the defaults, including the choice of providers.
-The Windows installer includes the Linux runtime used by its WSL gateway.
+Debian-based source installs can stage the companion from the verified release
+package. The Windows installer includes the Linux runtime used by its WSL gateway.
 
 Native routes include NATS, MQTT, Nostr, STOMP, Centrifugo, a compatible
 WebSocket relay, and HTTPS mailbox polling. An SSE route uses HTTP polling

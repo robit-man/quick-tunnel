@@ -271,6 +271,35 @@ def fetch_package(version, target, size, digest):
         raise ValueError("The Debian package failed SHA-256 verification.")
 
 
+def validate_package(package, version, arch):
+    fields = subprocess.check_output(
+        ["/usr/bin/dpkg-deb", "--show", "--showformat=${Package}\t${Version}\t${Architecture}", str(package)],
+        text=True,
+    ).split("\t")
+    if fields != [DEB_PACKAGE, version, arch]:
+        raise ValueError("Downloaded Debian package metadata does not match the release.")
+
+
+def stage_peer_runtime(target):
+    arch = subprocess.check_output(["/usr/bin/dpkg", "--print-architecture"], text=True).strip()
+    if arch not in ("amd64", "arm64"):
+        raise ValueError(f"No bundled peer runtime published for {arch}.")
+    version, name, size, digest = latest_package(arch)
+    with tempfile.TemporaryDirectory(prefix="tty-peer-package-", dir="/var/tmp") as directory:
+        root = Path(directory)
+        package = root / name
+        fetch_package(version, package, size, digest)
+        validate_package(package, version, arch)
+        subprocess.run(["/usr/bin/dpkg-deb", "--extract", str(package), str(root / "package")], check=True)
+        runtime = root / "package/usr/libexec/tty-peer"
+        files = list(runtime.iterdir())
+        if not {"node", "tty-peer-host.mjs", "tty-peer-client.mjs"} <= {file.name for file in files} or not all(
+            file.is_file() and not file.is_symlink() and re.fullmatch(r"[a-zA-Z0-9._-]+", file.name) for file in files
+        ):
+            raise ValueError("Invalid packaged TTY peer runtime.")
+        shutil.copytree(runtime, target)
+
+
 def available_package():
     inventory = subprocess.run(
         ["/usr/bin/dpkg-query", "-W", "-f=${Package}\t${db:Status-Status}\t${Version}\n",
@@ -304,12 +333,7 @@ def install_package_automatically():
     with tempfile.TemporaryDirectory(prefix="tty-package-", dir="/var/tmp") as directory:
         package = Path(directory) / name
         fetch_package(version, package, size, digest)
-        fields = subprocess.check_output(
-            ["/usr/bin/dpkg-deb", "--show", "--showformat=${Package}\t${Version}\t${Architecture}", str(package)],
-            text=True,
-        ).split("\t")
-        if fields != [DEB_PACKAGE, version, arch]:
-            raise ValueError("Downloaded Debian package metadata does not match the release.")
+        validate_package(package, version, arch)
         slots = tunnel_slots(strict=True)
         print(f"Installing Quick Tunnel package {version}.", flush=True)
         os.chmod(directory, 0o755)
@@ -328,6 +352,7 @@ def main() -> int:
     mode.add_argument("--auto", action="store_true",
                       help="install the latest revision as root and restore tunnels")
     mode.add_argument("--auto-package", action="store_true", help="install the latest Debian release and restore tunnels")
+    mode.add_argument("--stage-peer-runtime", type=Path, help="extract the verified peer runtime for a source install")
     args = parser.parse_args()
     try:
         if args.check:
@@ -340,6 +365,8 @@ def main() -> int:
             install_automatically()
         elif args.auto_package:
             install_package_automatically()
+        elif args.stage_peer_runtime:
+            stage_peer_runtime(args.stage_peer_runtime)
         else:
             install_latest()
     except (OSError, ValueError, tarfile.TarError, subprocess.SubprocessError) as exc:

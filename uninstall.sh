@@ -51,6 +51,7 @@ rm -f \
     /etc/systemd/user/cloudflared-quick-tunnel-indicator.service \
     /usr/share/applications/cloudflared-quick-tunnel-indicator.desktop
 
+rm -rf -- /usr/local/libexec/tty-peer
 systemctl daemon-reload
 systemctl reset-failed
 echo "Removed Cloudflare Quick Tunnel. Running user indicators exit at logout."

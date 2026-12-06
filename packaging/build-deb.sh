@@ -31,6 +31,7 @@ install -Dm644 packaging/debian-migrate-source.py "$stage/usr/libexec/quick-tunn
 mkdir -p "$stage/usr/share/quick-tunnel"
 awk '/^cat > "\$manifest" <<.FILES./ { files=1; next } /^FILES$/ { files=0 } files && $3 ~ /^\/(usr\/local|etc\/systemd)\// { print $3 }' \
     install.sh > "$stage/usr/share/quick-tunnel/source-files"
+printf '%s\n' /usr/local/libexec/tty-peer >> "$stage/usr/share/quick-tunnel/source-files"
 
 install -Dm644 xdg/cloudflared-quick-tunnel-indicator.desktop \
     "$stage/etc/xdg/autostart/cloudflared-quick-tunnel-indicator.desktop"

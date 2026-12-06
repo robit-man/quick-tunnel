@@ -280,11 +280,24 @@ cat > "$manifest" <<'FILES'
 0644 xdg/cloudflared-quick-tunnel-indicator.desktop /usr/share/applications/cloudflared-quick-tunnel-indicator.desktop
 FILES
 
-while read -r mode source destination; do
-    source_path=$project_dir/$source
-    if [ "$source" = revision ]; then
-        source_path=$stage/revision
+if [ ! -x /usr/local/libexec/tty-peer/node ] && command -v dpkg-deb >/dev/null 2>&1; then
+    if /usr/bin/python3 -I "$project_dir/src/cloudflared_quick_tunnel_update.py" --stage-peer-runtime "$stage/peer"; then
+        for file in "$stage/peer/"*; do
+            mode=0644
+            if [ -x "$file" ]; then mode=0755; fi
+            printf '%s %s /usr/local/libexec/tty-peer/%s\n' "$mode" "$file" "${file##*/}" >> "$manifest"
+        done
+    else
+        echo 'The bundled peer runtime is unavailable. The installed Relay configuration is still supported.' >&2
     fi
+fi
+
+while read -r mode source destination; do
+    case "$source" in
+        revision) source_path=$stage/revision ;;
+        "$stage/"*) source_path=$source ;;
+        *) source_path=$project_dir/$source ;;
+    esac
     install -D -o root -g root -m "$mode" "$source_path" "$stage/new$destination"
     if [ -e "$destination" ] || [ -L "$destination" ]; then
         mkdir -p "$(dirname "$stage/old$destination")"
