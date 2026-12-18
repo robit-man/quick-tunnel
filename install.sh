@@ -280,7 +280,11 @@ cat > "$manifest" <<'FILES'
 0644 xdg/cloudflared-quick-tunnel-indicator.desktop /usr/share/applications/cloudflared-quick-tunnel-indicator.desktop
 FILES
 
-if [ ! -x /usr/local/libexec/tty-peer/node ] && command -v dpkg-deb >/dev/null 2>&1; then
+# A source install keeps the runtime it staged first; refresh it when the pinned
+# companion source has moved on so an updated registry or companion fix lands.
+runtime_revision=$(sed -nE 's/^TTY source ([0-9a-f]{40})$/\1/p' /usr/local/libexec/tty-peer/SOURCE.txt 2>/dev/null | head -1)
+pinned_revision=$(sed -nE 's/^revision=([0-9a-f]{40})$/\1/p' "$project_dir/packaging/build-peer-runtime.sh" 2>/dev/null | head -1)
+if { [ ! -x /usr/local/libexec/tty-peer/node ] || { [ -n "$pinned_revision" ] && [ "$runtime_revision" != "$pinned_revision" ]; }; } && command -v dpkg-deb >/dev/null 2>&1; then
     if /usr/bin/python3 -I "$project_dir/src/cloudflared_quick_tunnel_update.py" --stage-peer-runtime "$stage/peer"; then
         for file in "$stage/peer/"*; do
             case "${file##*/}" in
