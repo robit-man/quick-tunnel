@@ -14,6 +14,20 @@ const common = {
   legalComments: 'linked',
   metafile: true
 };
+// Trystero retires Nostr relays that reject with blocked/restricted/auth-required/pow
+// reasons, but Nostr relays report IP blocks as "rejected: your IP has been temporarily
+// blocked". Treat that prefix as terminal as well so a blocked relay is dropped for the
+// session rather than being retried into a longer block. This mirrors the patch applied
+// by the TTY site build in scripts/embed-share.mjs.
+const terminalRejections = '/^(blocked|restricted|auth-required|pow):/';
+const patchedRejections = '/^(blocked|restricted|auth-required|pow|rejected):/';
+const patchTrysteroNostr = {name: 'tty-trystero-nostr-patch', setup(builder) {
+  builder.onLoad({filter: /@trystero-p2p[\\/]nostr[\\/]/}, async args => {
+    const contents = await readFile(args.path, 'utf8');
+    if (!contents.includes(terminalRejections)) return;
+    return {contents: contents.replace(terminalRejections, patchedRejections), loader: 'js'};
+  });
+}};
 const {metafile: peer} = await build({
   ...common,
   entryPoints: ['scripts/tty-peer-host.mjs', 'scripts/tty-peer-client.mjs'],
@@ -23,7 +37,7 @@ const {metafile: peer} = await build({
   format: 'esm',
   plugins: [{name:'nkn-commonjs', setup(builder) {
     builder.onResolve({filter:/^\.\/nkn-stream\.mjs$/}, () => ({path:'./nkn-stream.cjs', external:true}));
-  }}],
+  }}, patchTrysteroNostr],
   // Some CommonJS dependencies load Node built-ins at run time.
   banner: {js: 'import {createRequire} from "node:module"; const require = createRequire(import.meta.url);'}
 });
