@@ -1,6 +1,13 @@
 {
   "legacyRelay": false,
   "iceServers": [{"urls": ["stun:stun.l.google.com:19302", "stun:stun.cloudflare.com:3478"]}],
+  "routes": [
+    {"type": "mqtt", "url": "wss://broker.emqx.io:8084/mqtt"},
+    {"type": "mqtt", "url": "wss://broker.hivemq.com:8884/mqtt"},
+    {"type": "nats", "url": "wss://demo.nats.io:8443"},
+    {"type": "nostr", "url": "wss://relay.nostr.net"},
+    {"type": "nostr", "url": "wss://relay.ditto.pub"}
+  ],
   "providers": [
     {"type": "nostr", "urls": [
       "wss://relay.nostr.net", "wss://relay.ditto.pub", "wss://bucket.coracle.social",
@@ -13,6 +20,7 @@
       "wss://relay.nostrhub.fr", "wss://relay.notoshi.win", "wss://relay.primal.net",
       "wss://relay.snort.social", "wss://relays.land/spatianostra", "wss://soloco.nl", "wss://yabu.me"
     ]},
-    {"type": "torrent", "urls": ["wss://tracker.webtorrent.dev/", "wss://tracker.openwebtorrent.com/"]}
+    {"type": "torrent", "urls": ["wss://tracker.webtorrent.dev/", "wss://tracker.openwebtorrent.com/", "wss://open.ftorrent.com"]},
+    {"type": "mqtt", "urls": ["wss://broker.emqx.io:8084/mqtt", "wss://broker.hivemq.com:8884/mqtt"]}
   ]
 }
