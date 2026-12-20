@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import random
 import re
 import secrets
@@ -26,11 +27,12 @@ HOST_FRAME_LIMIT = 65535
 CLIENT_ID = re.compile(rb"[0-9a-f]{32}")
 FRAME_LIMITS = {"host": HOST_FRAME_LIMIT, "esp": ESP_FRAME_LIMIT}
 PACKET_LIMIT = 2 * HOST_FRAME_LIMIT + 2048
+BINARY_BUFFER_LIMIT = 512 * 1024
 BROKER_ERRORS = (OSError, asyncio.TimeoutError, ValueError, WebSocketException)
 SUBPROTOCOLS = {"mqtt": ["mqtt"], "stomp": ["v12.stomp"]}
 
 
-def broker_routes(values):
+def broker_routes(values, *, host_only=False):
     if not isinstance(values, list) or len(values) > 12:
         raise ValueError("Invalid TTY broker routes")
     seen = set()
@@ -38,6 +40,9 @@ def broker_routes(values):
     for route in values:
         if not isinstance(route, dict) or route.get("type") not in ("nats", "mqtt", "nostr", "stomp", "centrifugo", "https", "sse", "relay"):
             raise ValueError("Unsupported TTY broker route")
+        esp_only = route.get("espOnly", False)
+        if type(esp_only) is not bool or (esp_only and route["type"] == "relay"):
+            raise ValueError("Invalid ESP broker scope")
         url = route.get("url")
         if not isinstance(url, str) or not 0 < len(url) <= 2048 or any(ord(char) <= 32 for char in url):
             raise ValueError("Invalid TTY broker endpoint")
@@ -51,7 +56,8 @@ def broker_routes(values):
         if item in seen:
             raise ValueError("Duplicate TTY broker route")
         seen.add(item)
-        routes.append(item)
+        if not host_only or not esp_only:
+            routes.append(item)
     return routes
 
 
@@ -60,8 +66,11 @@ class Nats:
         self.socket = socket
         self.buffer = bytearray()
         self.pong = False
+        self.max_packet = None
 
     async def publish(self, name, body):
+        if self.max_packet is not None and len(body) > self.max_packet:
+            raise ValueError("NATS maximum payload exceeded")
         header = f"PUB {name} {len(body)}\r\n".encode("ascii")
         await self.socket.send(header + body + b"\r\n")
 
@@ -76,7 +85,7 @@ class Nats:
 
     async def packets(self, subjects):
         async for data in self.socket:
-            if not isinstance(data, bytes) or len(self.buffer) + len(data) > PACKET_LIMIT:
+            if not isinstance(data, bytes) or len(self.buffer) + len(data) > BINARY_BUFFER_LIMIT:
                 raise ValueError("Invalid NATS buffer")
             self.buffer.extend(data)
             while self.buffer:
@@ -101,7 +110,15 @@ class Nats:
                         raise ValueError("Invalid NATS message end")
                     packet = name, bytes(self.buffer[offset:offset + size])
                     offset += size + 2
-                elif line.startswith(b"INFO ") and not self.pong:
+                elif line.startswith(b"INFO "):
+                    info = json.loads(line[5:])
+                    if not isinstance(info, dict):
+                        raise ValueError("Invalid NATS INFO")
+                    maximum = info.get("max_payload")
+                    if maximum is not None:
+                        if type(maximum) is not int or maximum < 81:
+                            raise ValueError("NATS maximum payload cannot carry TTY")
+                        self.max_packet = maximum
                     if not getattr(self, "connected", False):
                         await self.socket.send(b'CONNECT {"lang":"python","version":"1","protocol":1,"verbose":false,"echo":false}\r\n')
                         self.connected = True
@@ -149,7 +166,7 @@ class Mqtt:
         await self.write(0x10, b"\x00\x04MQTT\x04\x02\x00\x1e" + mqtt_string("tty-" + secrets.token_hex(8)))
         subscribed = False
         async for data in self.socket:
-            if not isinstance(data, bytes) or len(self.buffer) + len(data) > PACKET_LIMIT:
+            if not isinstance(data, bytes) or len(self.buffer) + len(data) > BINARY_BUFFER_LIMIT:
                 raise ValueError("Invalid MQTT buffer")
             self.buffer.extend(data)
             while len(self.buffer) >= 2:
@@ -221,8 +238,8 @@ class Admission:
         return True
 
 
-async def forward_broker(bus, port, identity, admission, on_ready):
-    subjects = {f"tty.{profile}.v1.{identity.lookup}.in": profile for profile in FRAME_LIMITS}
+async def forward_broker(bus, port, identity, admission, on_ready, profiles=FRAME_LIMITS):
+    subjects = {f"tty.{profile}.v1.{identity.lookup}.in": profile for profile in FRAME_LIMITS if profile in profiles}
     peers = {}
 
     async def maintain():
@@ -241,9 +258,11 @@ async def forward_broker(bus, port, identity, admission, on_ready):
     async def bridge(queue, profile, destination):
         try:
             limit = FRAME_LIMITS[profile]
+            max_packet = getattr(bus, "max_packet", None)
+            headers = {"X-TTY-Preferred-Frame": str(min(limit, max_packet - 1))} if max_packet else None
             async with connect(
                 f"ws://127.0.0.1:{port}/ws/v2" + ("/esp" if profile == "esp" else ""),
-                open_timeout=3, close_timeout=.5, compression=None, max_queue=4, max_size=limit,
+                open_timeout=3, close_timeout=.5, compression=None, max_queue=4, max_size=limit, extra_headers=headers,
             ) as socket:
                 async def upstream():
                     while True:
@@ -323,20 +342,26 @@ async def forward_broker(bus, port, identity, admission, on_ready):
 @asynccontextmanager
 async def open_bus(kind, url):
     if kind in ("https", "sse"):
-        yield Http(url)
+        bus = Http(url)
+        try:
+            yield bus
+        finally:
+            await bus.close()
         return
     buses = {"mqtt": Mqtt, "nats": Nats, "stomp": Stomp, "centrifugo": Centrifugo, "nostr": Nostr}
+    max_size = BINARY_BUFFER_LIMIT if kind in ("nats", "mqtt") else PACKET_LIMIT
     async with connect(url, subprotocols=SUBPROTOCOLS.get(kind), open_timeout=5,
-                       close_timeout=.5, max_size=PACKET_LIMIT, max_queue=8, compression=None) as socket:
+                       close_timeout=.5, max_size=max_size, max_queue=4, compression=None) as socket:
         yield buses[kind](socket)
 
 
 async def publish_brokers(port, identity, routes, on_ready):
     admission = Admission(base64.urlsafe_b64decode(identity.token + "="))
 
-    async def run(kind, url):
+    async def run(kind, url, profiles):
         delay = 1
         while True:
+            retry_after = 0
             try:
                 async with open_bus(kind, url) as bus:
                     def ready():
@@ -344,13 +369,15 @@ async def publish_brokers(port, identity, routes, on_ready):
                         delay = 1
                         on_ready()
 
-                    await forward_broker(bus, port, identity, admission, ready)
-            except BROKER_ERRORS:
-                pass
-            await asyncio.sleep(delay * random.uniform(.75, 1.25))
+                    await forward_broker(bus, port, identity, admission, ready, profiles)
+            except BROKER_ERRORS as error:
+                if getattr(error, "status_code", None) == 429:
+                    value = error.headers.get("Retry-After", "")
+                    retry_after = min(300, int(value)) if value.isdigit() else 30
+            await asyncio.sleep(max(retry_after, delay * random.uniform(.75, 1.25)))
             delay = min(60, delay * 2)
 
-    await asyncio.gather(*(run(kind, url) for kind, url in routes))
+    await asyncio.gather(*(run(kind, url, profiles) for (kind, url), profiles in routes.items()))
 
 
 class BrokerClient:
@@ -431,7 +458,8 @@ async def broker_connection(kind, url, psk, lookup):
             message, finish = initiate(psk)
             await wire.send(message)
             incoming, outgoing = finish(await asyncio.wait_for(wire.recv(), 8))
-            yield SecureSocket(wire, incoming, outgoing)
+            maximum = getattr(bus, "max_packet", None)
+            yield SecureSocket(wire, incoming, outgoing, preferred_frame=maximum - 33 if maximum else None)
         finally:
             try:
                 await wire.close()

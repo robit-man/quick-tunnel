@@ -229,11 +229,11 @@ async def legacy_connection(psk: bytes, address: str | None, server=f"wss://{SIT
         yield await authenticate_wire(wire, psk)
 
 
-async def authenticate_wire(wire, psk):
+async def authenticate_wire(wire, psk, preferred_frame=None):
     message, finish = initiate(psk)
     await wire.send(message)
     incoming, outgoing = finish(await asyncio.wait_for(wire.recv(), 10))
-    return SecureSocket(wire, incoming, outgoing)
+    return SecureSocket(wire, incoming, outgoing, preferred_frame=preferred_frame)
 
 
 def nkn_address(psk: bytes) -> str:
@@ -293,7 +293,7 @@ async def peer_connection(psk: bytes, path: Path, config: dict, provider: str):
     wire = PeerPipe(process)
     try:
         await wire.send(setup)
-        yield await authenticate_wire(wire, psk)
+        yield await authenticate_wire(wire, psk, preferred_frame=16000)
     finally:
         await wire.close()
         try:
@@ -310,7 +310,7 @@ async def peer_connection(psk: bytes, path: Path, config: dict, provider: str):
 @asynccontextmanager
 async def relay_connection(psk: bytes, address: str | None):
     path, config = signaling_config()
-    routes = broker_routes(config.get("routes", []))
+    routes = broker_routes(config.get("routes", []), host_only=True)
     legacy = config.get("legacyRelay", config.get("relay", True))
     if not isinstance(legacy, bool):
         raise ValueError("Invalid legacyRelay setting.")

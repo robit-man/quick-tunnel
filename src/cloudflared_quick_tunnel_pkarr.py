@@ -37,12 +37,13 @@ def directory_endpoints(config):
     return endpoints
 
 
-def sign_routes(psk, routes, sequence, expires):
+def sign_routes(psk, routes, sequence, expires, esp_only=()):
     signing = Ed25519PrivateKey.from_private_bytes(hmac.digest(psk, LABEL, "sha256"))
     public = signing.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
     name = base64.b32encode(public).decode().rstrip("=").translate(TRANSLATE)
     label = b"\x04_tty" + bytes([len(name)]) + name.encode() + b"\0"
-    routes = [{"type": kind, "url": url} for kind, url in routes]
+    routes = [{"type": kind, "url": url, **({"espOnly": True} if (kind, url) in esp_only else {})}
+              for kind, url in routes]
     manifest = json.dumps({"v": 1, "exp": expires, "routes": routes}, separators=(",", ":")).encode()
     content = b"".join(bytes([len(manifest[pos:pos + 255])]) + manifest[pos:pos + 255]
                        for pos in range(0, len(manifest), 255))
@@ -54,11 +55,11 @@ def sign_routes(psk, routes, sequence, expires):
     return name, signing.sign(digest) + sequence.to_bytes(8, "big") + dns
 
 
-async def publish_directory(identity, routes, endpoints):
+async def publish_directory(identity, routes, endpoints, esp_only=()):
     psk = base64.urlsafe_b64decode(identity.token + "=")
     while True:
         now = time.time_ns() // 1000
-        name, record = sign_routes(psk, routes, now, now // 1_000_000 + 180)
+        name, record = sign_routes(psk, routes, now, now // 1_000_000 + 180, esp_only)
 
         def send(url):
             connection = http.client.HTTPSConnection(url.hostname, url.port, timeout=6)

@@ -3,7 +3,7 @@ set -euo pipefail
 
 target=$1
 output=$2
-revision=854a850a2ff374cb2b26566c19d8805fbc38f599
+revision=98aef7916eb8473a0c9031b8d2ecd114dd182910
 node_version=v24.23.0
 case "$target" in
     linux-amd64) platform=linux-x64; extension=xz ;;

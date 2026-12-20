@@ -293,14 +293,23 @@ async def publish_network(port: int, identity: RelayIdentity, *, on_ready) -> No
     if not isinstance(use_relay, bool):
         raise ValueError("Invalid legacyRelay setting")
     routes = broker_routes(config.get("routes", []))
+    host_routes = set(broker_routes(config.get("routes", []), host_only=True))
+    esp_only = set(routes) - host_routes
     websocket_relays = [url for kind, url in routes if kind == "relay"]
-    native_routes = list(dict.fromkeys(("https" if kind == "sse" else kind, url.rstrip("/") if kind in ("sse", "https") else url)
-                                       for kind, url in routes if kind != "relay"))
+    native_routes = {}
+    for kind, url in routes:
+        if kind == "relay":
+            continue
+        endpoint = ("https", url.rstrip("/")) if kind in ("sse", "https") else (kind, url)
+        profiles = native_routes.setdefault(endpoint, set())
+        profiles.add("esp")
+        if (kind, url) in host_routes:
+            profiles.add("host")
     directories = directory_endpoints(config.get("directory"))
     if directories:
         if not routes:
             raise ValueError("Pkarr publication requires native routes")
-        sign_routes(base64.urlsafe_b64decode(identity.token + "="), routes, 0, 0)
+        sign_routes(base64.urlsafe_b64decode(identity.token + "="), routes, 0, 0, esp_only)
     if not use_relay and not config.get("providers") and not routes:
         raise ValueError("No transport providers are configured")
 
@@ -329,7 +338,7 @@ async def publish_network(port: int, identity: RelayIdentity, *, on_ready) -> No
     for url in websocket_relays:
         tasks.append(asyncio.create_task(publish_relay(port, identity, on_ready=ready, relay_url=url.rstrip("/"))))
     if directories:
-        tasks.append(asyncio.create_task(publish_directory(identity, routes, directories)))
+        tasks.append(asyncio.create_task(publish_directory(identity, routes, directories, esp_only)))
     try:
         await asyncio.gather(*tasks)
     finally:

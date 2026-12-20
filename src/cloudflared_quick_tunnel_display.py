@@ -120,9 +120,15 @@ async def desktop_channel(wire, attachment, command) -> None:
             attachment.desktop_ready -= 1
 
 
+class QuickTunnelRateLimited(OSError):
+    pass
+
+
 async def quick_hostname(tunnel) -> str:
     hostname = None
     while line := await tunnel.stderr.readline():
+        if b'429 Too Many Requests' in line or b'error code: 1015' in line:
+            raise QuickTunnelRateLimited("Quick Tunnel provisioning rate limited")
         match = QUICK_HOST.search(line)
         if match:
             hostname = match.group(1).decode("ascii")
@@ -151,67 +157,155 @@ def cloudflared_path() -> str | None:
     return str(bundled) if os.access(bundled, os.X_OK) else which("cloudflared")
 
 
-async def desktop_upgrade(attachment, command) -> None:
-    """Advertise a dedicated loopback listener over the original encrypted connection."""
-    finished = asyncio.Event()
-    opened = asyncio.Event()
-    secret = secrets.token_bytes(32)
-    token = base64.urlsafe_b64encode(secret).rstrip(b"=").decode("ascii")
+class DesktopOffer:
+    def __init__(self, attachment, command):
+        self.attachment = attachment
+        self.command = command
+        self.secret = secrets.token_bytes(32)
+        self.opened = asyncio.Event()
+        self.finished = asyncio.Event()
+        self.endpoint = None
 
-    async def connect(endpoint):
-        if endpoint.path != "/ws/desktop" or opened.is_set() or attachment.closed.is_set():
+
+class DesktopTunnelPool:
+    """Reuse one public tunnel without sharing any desktop authentication key."""
+
+    def __init__(self):
+        self.listener = None
+        self.tunnel = None
+        self.log_task = None
+        self.start_task = None
+        self.hostname = None
+        self.pending = {}
+        self.handshakes = 0
+        self.retry_at = 0
+        self.closed = False
+
+    async def connect(self, endpoint):
+        if endpoint.path != "/ws/desktop" or not self.pending or self.handshakes >= 24:
             await endpoint.close(1008)
             return
+        self.handshakes += 1
+        offer = None
         try:
             incoming = await asyncio.wait_for(endpoint.recv(), HELLO_TIMEOUT)
-            reply, read_key, write_key = respond(secret, incoming)
-        except (TimeoutError, asyncio.TimeoutError, ConnectionClosed, InvalidTag, ValueError):
+            for secret, candidate in self.pending.items():
+                if candidate.attachment.closed.is_set():
+                    continue
+                try:
+                    reply, read_key, write_key = respond(secret, incoming)
+                except (InvalidTag, ValueError):
+                    continue
+                offer = candidate
+                break
+            if offer is None:
+                await endpoint.close(1008)
+                return
+            self.pending.pop(offer.secret)
+            offer.endpoint = endpoint
+            offer.opened.set()
+        except (asyncio.TimeoutError, ConnectionClosed):
             await endpoint.close(1008)
             return
-        if opened.is_set() or attachment.closed.is_set():
-            await endpoint.close(1008)
-            return
-        opened.set()
+        finally:
+            self.handshakes -= 1
         try:
             await endpoint.send(reply)
-            await desktop_channel(SecureSocket(endpoint, read_key, write_key), attachment, command)
+            await desktop_channel(SecureSocket(endpoint, read_key, write_key), offer.attachment, offer.command)
         except ConnectionClosed:
             pass
         finally:
-            finished.set()
+            offer.finished.set()
 
-    tunnel = None
-    tasks = []
-    try:
+    async def stop_tunnel(self):
+        listener, tunnel, logs = self.listener, self.tunnel, self.log_task
+        self.listener = self.tunnel = self.log_task = self.hostname = None
+        if listener:
+            listener.close()
+            await listener.wait_closed()
+        if tunnel:
+            await stop_process(tunnel)
+        if logs:
+            logs.cancel()
+            await asyncio.gather(logs, return_exceptions=True)
+
+    async def start(self):
+        await self.stop_tunnel()
+        if asyncio.get_running_loop().time() < self.retry_at:
+            raise QuickTunnelRateLimited("Quick Tunnel is cooling down")
         binary = cloudflared_path()
         if not binary:
             raise OSError("cloudflared is unavailable")
-        async with serve(connect, "127.0.0.1", 0, compression=None, close_timeout=0.5,
-                         max_size=MAX_MESSAGE, max_queue=4) as listener:
-            port = listener.sockets[0].getsockname()[1]
-            tunnel = await asyncio.create_subprocess_exec(
+        try:
+            self.listener = await serve(self.connect, "127.0.0.1", 0, compression=None,
+                                        close_timeout=.5, max_size=MAX_MESSAGE, max_queue=4)
+            port = self.listener.sockets[0].getsockname()[1]
+            self.tunnel = await asyncio.create_subprocess_exec(
                 binary, "tunnel", "--config", os.devnull, "--no-autoupdate", "--metrics", "127.0.0.1:0",
                 "--url", f"http://127.0.0.1:{port}", stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
             )
-            hostname = await asyncio.wait_for(quick_hostname(tunnel), 25)
-            tasks = [asyncio.create_task(tunnel.wait()), asyncio.create_task(attachment.closed.wait()),
-                     asyncio.create_task(finished.wait()), asyncio.create_task(opened.wait()),
-                     asyncio.create_task(drain_logs(tunnel))]
+            hostname = await asyncio.wait_for(quick_hostname(self.tunnel), 25)
+            self.log_task = asyncio.create_task(drain_logs(self.tunnel))
             await asyncio.wait_for(wait_for_dns(hostname), 12)
+            self.hostname = hostname
+        except BaseException as error:
+            if isinstance(error, QuickTunnelRateLimited):
+                self.retry_at = asyncio.get_running_loop().time() + 120
+            await self.stop_tunnel()
+            raise
+
+    async def ensure(self):
+        if self.closed:
+            raise OSError("Desktop tunnel pool is closed")
+        if self.hostname and self.tunnel and self.tunnel.returncode is None:
+            return self.hostname, self.tunnel
+        if self.start_task is None or self.start_task.done():
+            self.start_task = asyncio.create_task(self.start())
+            # An individual desktop can be closed while provisioning is shared.
+            self.start_task.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+        await asyncio.shield(self.start_task)
+        if self.closed or not self.hostname or self.tunnel is None or self.tunnel.returncode is not None:
+            raise OSError("Desktop tunnel is unavailable")
+        return self.hostname, self.tunnel
+
+    async def upgrade(self, attachment, command):
+        offer = DesktopOffer(attachment, command)
+        tasks = []
+        try:
+            hostname, tunnel = await self.ensure()
+            if attachment.closed.is_set():
+                return
+            if len(self.pending) >= 16:
+                raise OSError("Too many pending desktop offers")
+            self.pending[offer.secret] = offer
+            token = base64.urlsafe_b64encode(offer.secret).rstrip(b"=").decode("ascii")
             await attachment.websocket.send(json.dumps({"type": "desktop-offer", "host": hostname, "key": token}))
-            done, _ = await asyncio.wait(tasks[:4], timeout=30, return_when=asyncio.FIRST_COMPLETED)
+            tasks = [asyncio.create_task(tunnel.wait()), asyncio.create_task(attachment.closed.wait()),
+                     asyncio.create_task(offer.finished.wait()), asyncio.create_task(offer.opened.wait())]
+            done, _ = await asyncio.wait(tasks, timeout=30, return_when=asyncio.FIRST_COMPLETED)
             if tasks[3] in done:
                 await asyncio.wait(tasks[:3], return_when=asyncio.FIRST_COMPLETED)
             elif not attachment.closed.is_set():
                 await attachment.websocket.send(json.dumps({"type": "desktop-upgrade-unavailable"}))
-    except (OSError, asyncio.TimeoutError, ConnectionClosed):
-        if not attachment.closed.is_set():
-            with contextlib.suppress(ConnectionClosed):
-                await attachment.websocket.send(json.dumps({"type": "desktop-upgrade-unavailable"}))
-    finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        if tunnel:
-            await stop_process(tunnel)
+        except (OSError, asyncio.TimeoutError, ConnectionClosed) as error:
+            if not attachment.closed.is_set():
+                with contextlib.suppress(ConnectionClosed):
+                    notice = {"type": "desktop-upgrade-unavailable"}
+                    if isinstance(error, QuickTunnelRateLimited):
+                        notice["retryAfter"] = 120
+                    await attachment.websocket.send(json.dumps(notice))
+        finally:
+            self.pending.pop(offer.secret, None)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if offer.endpoint:
+                await offer.endpoint.close()
+
+    async def close(self):
+        self.closed = True
+        if self.start_task:
+            self.start_task.cancel()
+            await asyncio.gather(self.start_task, return_exceptions=True)
+        await self.stop_tunnel()

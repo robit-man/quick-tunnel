@@ -32,7 +32,7 @@ from cloudflared_quick_tunnel_relay import RelayIdentity, load_identity, publish
 from cloudflared_quick_tunnel_noise import MAX_MESSAGE, SecureSocket, SecureTransportError, respond  # noqa: E402
 from cloudflared_quick_tunnel_brokers import ESP_FRAME_LIMIT  # noqa: E402
 from cloudflared_quick_tunnel_files import FileError, serve_files  # noqa: E402
-from cloudflared_quick_tunnel_display import desktop_channel, desktop_upgrade  # noqa: E402
+from cloudflared_quick_tunnel_display import DesktopTunnelPool, desktop_channel  # noqa: E402
 from cloudflared_quick_tunnel_serial import serial_channel  # noqa: E402
 from cloudflared_quick_tunnel_terminal import (  # noqa: E402
     ProtocolError, TerminalSession, control_message, dimensions, resize, start_ssh,
@@ -415,6 +415,7 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
         "-o", "ServerAliveInterval=30",
     ]
     sessions: dict[str, TerminalSession] = {}
+    desktop_tunnels = DesktopTunnelPool()
 
     def launch(user, cols, rows, remote, resumable, control, options=(), env=None):
         if len(sessions) >= MAX_SESSIONS:
@@ -432,10 +433,10 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
         session.control_path = control
         ready = {"type": "ready", "v": 1}
         if resumable:
-            ready |= {"session": session_id, "resume": session.secret, "files": True, "serial": True}
+            ready |= {"session": session_id, "resume": session.secret, "files": True, "serial": True, "multipath": 1}
             if desktop_helper():
                 ready["desktop"] = True
-                session.upgrade_desktop = lambda attachment: desktop_upgrade(
+                session.upgrade_desktop = lambda attachment: desktop_tunnels.upgrade(
                     attachment, desktop_command(session, attachment.desktop_provider))
         return session, ready
 
@@ -475,7 +476,8 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
         session, offset = resume_target(request, sessions)
         resize(session.fd, *dimensions(request))
         attachment = session.claim(websocket, offset)
-        resumed = {"type": "resumed", "v": 1, "in": session.received, "offset": attachment.position, "serial": True}
+        resumed = {"type": "resumed", "v": 1, "in": session.received, "offset": attachment.position, "serial": True,
+                   "multipath": 1}
         if session.password_host_key:
             resumed |= {"auth": "password", "hostKey": session.password_host_key, "files": True,
                         "desktop": bool(session.upgrade_desktop)}
@@ -492,15 +494,25 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
         except ConnectionClosed:
             return
         max_frame = ESP_FRAME_LIMIT if relay.path == "/ws/v2/esp" else MAX_MESSAGE
-        websocket = SecureSocket(relay, incoming, outgoing, max_frame)
+        frame_hint = relay.request_headers.get("X-TTY-Preferred-Frame", "")
+        preferred = int(frame_hint) if re.fullmatch(r"[0-9]{2,5}", frame_hint) and 48 <= int(frame_hint) <= MAX_MESSAGE else None
+        websocket = SecureSocket(relay, incoming, outgoing, max_frame, preferred)
         try:
             try:
                 message = await asyncio.wait_for(websocket.recv(), HELLO_TIMEOUT)
             except asyncio.TimeoutError:
                 raise ProtocolError("timeout", "Timed out waiting for terminal hello") from None
             request = control_message(message)
-            if max_frame == ESP_FRAME_LIMIT and request.get("type") in ("desktop", "files", "serial"):
+            if max_frame == ESP_FRAME_LIMIT and request.get("type") in ("desktop", "files", "serial", "lane"):
                 raise ProtocolError("unsupported", "This route supports terminal traffic only.")
+            if request.get("type") == "lane":
+                session, offset = resume_target(request, sessions)
+                request = await session.serve_parallel(websocket, offset)
+                if request is None:
+                    return
+                claimed, _ = resume_target(request, sessions)
+                if claimed is not session:
+                    raise ProtocolError("bad_request", "A parallel path can only resume its own session")
             if request.get("type") == "files":
                 await files_for_session(websocket, owned_session(request, sessions), request)
                 return
@@ -520,7 +532,7 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
             start = {"resume": resume_session, "fork": fork_session}.get(request.get("type"), open_session)
             session, attachment, header = await start(websocket, request)
             if max_frame == ESP_FRAME_LIMIT:
-                for capability in ("desktop", "files", "serial"):
+                for capability in ("desktop", "files", "serial", "multipath"):
                     header.pop(capability, None)
             await session.serve(attachment, header)
         except ConnectionClosed:
@@ -565,6 +577,7 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
                 # Detached sessions have no connection handler to stop their PTYs.
                 await asyncio.gather(*(session.close() for session in list(sessions.values())))
     finally:
+        await desktop_tunnels.close()
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.remove_signal_handler(sig)
 

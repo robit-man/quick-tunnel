@@ -90,7 +90,8 @@ class SecureTransportError(Exception):
 
 
 class SecureSocket:
-    def __init__(self, socket, incoming: AESGCM, outgoing: AESGCM, max_message: int = MAX_MESSAGE) -> None:
+    def __init__(self, socket, incoming: AESGCM, outgoing: AESGCM, max_message: int = MAX_MESSAGE,
+                 preferred_frame: int | None = None) -> None:
         self.socket = socket
         self.incoming = incoming
         self.outgoing = outgoing
@@ -99,6 +100,7 @@ class SecureSocket:
         self.write_lock = asyncio.Lock()
         self.request_headers = socket.request_headers
         self.max_message = max_message
+        self.preferred_frame = min(max_message, preferred_frame or max_message)
 
     async def recv(self) -> str | bytes:
         frame = await self.socket.recv()
@@ -121,7 +123,7 @@ class SecureSocket:
 
     async def send(self, message: str | bytes) -> None:
         marker, body = (b"\x00", message.encode("utf-8")) if isinstance(message, str) else (b"\x01", message)
-        max_payload = self.max_message - 17
+        max_payload = (self.max_message if isinstance(message, str) else self.preferred_frame) - 17
         if isinstance(message, str) and len(body) > max_payload:
             raise SecureTransportError("Oversized Noise control message")
         async with self.write_lock:

@@ -33,6 +33,9 @@ MAX_CONTROL_SIZE = 4096
 OUTPUT_BUFFER = 1024 * 1024
 DETACH_TIMEOUT = 15 * 60
 READ_SIZE = 65536
+LANE_WINDOW = 64 * 1024
+LANE_CHUNK = 8192
+LANE_RATE = 256 * 1024
 PR_SET_PDEATHSIG = 1
 LIBC = ctypes.CDLL(None, use_errno=True)
 
@@ -183,6 +186,7 @@ class TerminalSession:
         self.exited = False
         self.ending = False
         self.attachment: Attachment | None = None
+        self.parallel_wire = None
         self.changed = asyncio.Condition()
         self.finished = asyncio.Event()
         self._closed = False
@@ -304,12 +308,76 @@ class TerminalSession:
             else:
                 raise ProtocolError("bad_request", "Expected a terminal resize message")
 
+    async def serve_parallel(self, websocket, offset: int) -> dict | None:
+        """Mirror a bounded output window on another authenticated carrier.
+
+        The primary attachment is still the sole PTY writer. Absolute offsets
+        let the viewer render the first arriving copy and acknowledge both.
+        """
+        if self.parallel_wire is not None or self.ending or self.exited or self._closed:
+            raise ProtocolError("busy", "A parallel terminal path is unavailable.", 1013)
+        self.parallel_wire = websocket
+        position = acknowledged = max(self.base, min(offset, self.end))
+        tasks = []
+
+        async def receive():
+            nonlocal acknowledged, position
+            async for message in websocket:
+                request = control_message(message)
+                kind = request.get("type")
+                if kind == "resume":
+                    return request
+                if kind != "lane-ack":
+                    raise ProtocolError("bad_request", "Expected a parallel terminal acknowledgment")
+                offset = request.get("offset")
+                if type(offset) is not int or not 0 <= offset <= self.end:
+                    raise ProtocolError("bad_request", "Invalid parallel terminal offset")
+                async with self.changed:
+                    acknowledged = max(acknowledged, offset)
+                    position = max(position, acknowledged)
+                    self.changed.notify_all()
+                if request.get("ping") is True:
+                    await websocket.send(json.dumps({"type": "lane-pong"}))
+
+        async def transmit():
+            nonlocal position
+            chunk_limit = min(LANE_CHUNK, websocket.preferred_frame - 25)
+            while True:
+                async with self.changed:
+                    await self.changed.wait_for(lambda: self.exited or self.ending or self._closed or
+                                                max(position, self.base) < min(self.end, acknowledged + LANE_WINDOW))
+                    if self.exited or self.ending or self._closed:
+                        return
+                    start = max(position, self.base)
+                    end = min(self.end, acknowledged + LANE_WINDOW, start + chunk_limit)
+                    chunk = bytes(self.buffer[start - self.base:end - self.base])
+                await websocket.send(struct.pack("!Q", start) + chunk)
+                position = max(position, end)
+                await asyncio.sleep(len(chunk) / LANE_RATE)
+
+        try:
+            await websocket.send(json.dumps({"type": "lane-ready", "v": 1, "offset": position}))
+            incoming = asyncio.create_task(receive())
+            tasks = [incoming, asyncio.create_task(transmit()), asyncio.create_task(websocket.wait_closed())]
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+            return incoming.result() if incoming in done else None
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if self.parallel_wire is websocket:
+                self.parallel_wire = None
+
     def claim(self, websocket, position: int) -> Attachment:
         """Make this WebSocket the session's only attachment."""
         if self._expiry is not None:
             self._expiry.cancel()
             self._expiry = None
         previous = self.attachment
+        if self.parallel_wire is not None and self.parallel_wire is not websocket:
+            self._spawn(self.parallel_wire.close())
         self.attachment = Attachment(websocket, max(self.base, min(position, self.end)))
         self.connected_at = datetime.now(timezone.utc).isoformat()
         self.client_ip = client_ip(websocket)
@@ -375,6 +443,8 @@ class TerminalSession:
         if self._closed:
             return
         self._closed = True
+        if self.parallel_wire is not None:
+            self._spawn(self.parallel_wire.close())
         if self._expiry is not None:
             self._expiry.cancel()
         self._pump.cancel()

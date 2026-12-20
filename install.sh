@@ -285,7 +285,8 @@ FILES
 runtime_revision=$(sed -nE 's/^TTY source ([0-9a-f]{40})$/\1/p' /usr/local/libexec/tty-peer/SOURCE.txt 2>/dev/null | head -1)
 pinned_revision=$(sed -nE 's/^revision=([0-9a-f]{40})$/\1/p' "$project_dir/packaging/build-peer-runtime.sh" 2>/dev/null | head -1)
 if { [ ! -x /usr/local/libexec/tty-peer/node ] || { [ -n "$pinned_revision" ] && [ "$runtime_revision" != "$pinned_revision" ]; }; } && command -v dpkg-deb >/dev/null 2>&1; then
-    if /usr/bin/python3 -I "$project_dir/src/cloudflared_quick_tunnel_update.py" --stage-peer-runtime "$stage/peer"; then
+    if /usr/bin/python3 -I "$project_dir/src/cloudflared_quick_tunnel_update.py" --stage-peer-runtime "$stage/peer" &&
+        { [ -z "$pinned_revision" ] || grep -Fxq "TTY source $pinned_revision" "$stage/peer/SOURCE.txt"; }; then
         for file in "$stage/peer/"*; do
             case "${file##*/}" in
                 node) mode=0755 ;;

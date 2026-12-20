@@ -4,7 +4,57 @@ from __future__ import annotations
 
 import asyncio
 import http.client
+import re
+import select
+import threading
+import time
 from urllib.parse import urlsplit
+
+
+class ConnectionLane:
+    """One reusable HTTPS connection, with no concurrent HTTP exchanges."""
+
+    def __init__(self, endpoint):
+        self.connection = http.client.HTTPSConnection(endpoint.hostname, endpoint.port, timeout=3)
+        self.lock = threading.Lock()
+        self.closed = False
+        self.last_used = 0
+        self.idle_limit = 3
+
+    def exchange(self, method, path, body, headers):
+        with self.lock:
+            if self.closed:
+                raise OSError("TTY mailbox connection closed")
+            socket = self.connection.sock
+            if socket and (time.monotonic() - self.last_used > self.idle_limit or select.select([socket], [], [], 0)[0]):
+                self.connection.close()
+            try:
+                self.connection.request(method, path, body=body, headers=headers)
+                response = self.connection.getresponse()
+                keepalive = re.search(r"(?:^|,\s*)timeout=(\d{1,4})(?:,|$)", response.getheader("Keep-Alive", ""))
+                self.idle_limit = max(0, min(30, int(keepalive[1]) - 1)) if keepalive else 3
+                if response.length is None or not 0 <= response.length <= 65568:
+                    raise ValueError("Invalid TTY mailbox response length")
+                if method == "POST" and response.status == 429:
+                    response.read()
+                    retry = response.getheader("Retry-After", "")
+                    return None, min(300, int(retry)) if retry.isdigit() else .1
+                if response.status != 200:
+                    raise ValueError("TTY mailbox refused the request")
+                return response.read(), response.getheader("TTY-Mailbox-Long-Poll") == "1"
+            except http.client.HTTPException as error:
+                self.connection.close()
+                raise ValueError("Invalid TTY mailbox response") from error
+            except (OSError, ValueError):
+                self.connection.close()
+                raise
+            finally:
+                self.last_used = time.monotonic()
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            self.connection.close()
 
 
 class Http:
@@ -12,31 +62,30 @@ class Http:
         self.endpoint = urlsplit(endpoint)
         self.pong = False
         self.entries = {}
+        self.lanes = {}
+        self.long_poll = set()
 
     async def request(self, method, topic, participant, body=None):
         path = self.endpoint.path.rstrip("/") + f"/v1/mesh/{topic}/{participant}"
-
-        def exchange():
-            connection = http.client.HTTPSConnection(self.endpoint.hostname, self.endpoint.port, timeout=3)
-            try:
-                connection.request(method, path, body=body, headers={"Content-Type": "application/octet-stream"})
-                response = connection.getresponse()
-                if method == "POST" and response.status == 429:
-                    return None
-                if response.status != 200 or response.length is None or not 0 <= response.length <= 65568:
-                    raise ValueError("TTY mailbox refused the request")
-                return response.read()
-            except http.client.HTTPException as error:
-                raise ValueError("Invalid TTY mailbox response") from error
-            finally:
-                connection.close()
+        key = ("read" if method == "GET" else "write", topic, participant)
+        lane = self.lanes.get(key)
+        if lane is None:
+            lane = self.lanes[key] = ConnectionLane(self.endpoint)
+        headers = {"Content-Type": "application/octet-stream"}
+        if method != "PUT" and topic in self.long_poll:
+            headers["Prefer"] = "wait=2"
 
         async with asyncio.timeout(4):
             while True:
-                result = await asyncio.to_thread(exchange)
-                if result is not None:
-                    return result
-                await asyncio.sleep(.1)
+                data, supported = await asyncio.to_thread(lane.exchange, method, path, body, headers)
+                if data is not None:
+                    if method == "PUT" and supported:
+                        self.long_poll.add(topic)
+                    return data
+                await asyncio.sleep(max(.1, supported))
+
+    async def close(self):
+        await asyncio.gather(*(asyncio.to_thread(lane.close) for lane in self.lanes.values()))
 
     async def ping(self):
         # Polls use a bounded, verified TLS request. A failed poll closes the route.
@@ -62,11 +111,29 @@ class Http:
             await self.request("PUT", topic, id_)
         self.pong = True
         yield None, b""
-        while True:
-            frames = await asyncio.gather(*(self.request("GET", topic, id_)
-                                            for topic, (_, id_) in self.entries.items()))
-            for packet, (name, _) in zip(frames, self.entries.values()):
+        async def poll(topic, participant):
+            last_frame = time.monotonic()
+            while True:
+                started = time.monotonic()
+                packet = await self.request("GET", topic, participant)
                 if packet:
-                    yield name, packet
-            if not any(frames):
-                await asyncio.sleep(.3)
+                    return packet
+                if topic not in self.long_poll or time.monotonic() - started < 1:
+                    await asyncio.sleep(.05 if time.monotonic() - last_frame < 2 else .3)
+
+        def start(topic):
+            return asyncio.create_task(poll(topic, self.entries[topic][1]))
+
+        pending = {start(topic): topic for topic in self.entries}
+        try:
+            while pending:
+                done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    topic = pending.pop(task)
+                    packet = task.result()
+                    pending[start(topic)] = topic
+                    yield self.entries[topic][0], packet
+        finally:
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)

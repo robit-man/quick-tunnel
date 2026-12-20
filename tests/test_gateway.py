@@ -12,14 +12,17 @@ import tempfile
 import unittest
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from noise.connection import NoiseConnection
 from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK, InvalidStatusCode
 from websockets.legacy.client import connect
+from websockets.legacy.server import serve
 
 from test_core import ROOT, load_module
 from cloudflared_quick_tunnel_terminal import wait_for_fd
+import cloudflared_quick_tunnel_display as display
 
 
 gateway = load_module("quick_tunnel_gateway", ROOT / "src/cloudflared_quick_tunnel_gateway.py")
@@ -58,6 +61,64 @@ class NoiseClient:
     @property
     def close_code(self):
         return self.wire.close_code
+
+
+class DesktopTunnelPoolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_concurrent_offers_share_tunnel_and_expire_independently(self):
+        pool = display.DesktopTunnelPool()
+        self.addAsyncCleanup(pool.close)
+        allocated = 0
+        stopped = asyncio.Event()
+        port = None
+
+        async def start():
+            nonlocal allocated, port
+            allocated += 1
+            pool.listener = await serve(pool.connect, "127.0.0.1", 0)
+            port = pool.listener.sockets[0].getsockname()[1]
+            pool.hostname = "test.trycloudflare.com"
+            pool.tunnel = SimpleNamespace(returncode=0, wait=stopped.wait)
+            pool.tunnel.returncode = None
+
+        async def stop(process):
+            stopped.set()
+
+        async def channel(wire, attachment, command):
+            await wire.send(json.dumps({"type": "desktop-ready", "command": command}))
+            await wire.wait_closed()
+
+        def attachment():
+            inbox = asyncio.Queue()
+            return SimpleNamespace(closed=asyncio.Event(), websocket=SimpleNamespace(send=inbox.put)), inbox
+
+        first, first_inbox = attachment()
+        second, second_inbox = attachment()
+        with patch.object(pool, "start", start), patch.object(display, "desktop_channel", channel), patch.object(display, "stop_process", stop):
+            tasks = [asyncio.create_task(pool.upgrade(first, "first")), asyncio.create_task(pool.upgrade(second, "second"))]
+            try:
+                offers = [json.loads(await asyncio.wait_for(inbox.get(), 2)) for inbox in (first_inbox, second_inbox)]
+                self.assertEqual(allocated, 1)
+                self.assertEqual(offers[0]["host"], offers[1]["host"])
+                self.assertNotEqual(offers[0]["key"], offers[1]["key"])
+                url = f"ws://127.0.0.1:{port}/ws/desktop"
+                for offer, command in zip(offers, ("first", "second")):
+                    async with connect(url) as wire:
+                        noise = reference_initiator(offer["key"])
+                        await wire.send(noise.write_message())
+                        self.assertEqual(noise.read_message(await wire.recv()), b"")
+                        self.assertEqual(json.loads(await NoiseClient(wire, noise).recv())["command"], command)
+                        async with connect(url) as reused:
+                            await reused.send(reference_initiator(offer["key"]).write_message())
+                            with self.assertRaises(ConnectionClosedError) as closed:
+                                await reused.recv()
+                            self.assertEqual(closed.exception.code, 1008)
+                await asyncio.wait_for(asyncio.gather(*tasks), 2)
+                self.assertFalse(pool.pending)
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                await pool.close()
 
 
 class GatewayTests(unittest.IsolatedAsyncioTestCase):
@@ -332,13 +393,39 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             async with self.secure_connection() as second:
                 await second.send(self.resume(ready, 5))
                 resumed = json.loads(await second.recv())
-                self.assertEqual(resumed, {"type": "resumed", "v": 1, "in": 3, "offset": 5, "serial": True})
+                self.assertEqual(resumed, {"type": "resumed", "v": 1, "in": 3, "offset": 5, "serial": True, "multipath": 1})
                 self.assertEqual(await self.read_bytes(second, 3), b"one")
                 await second.send(b"two")
                 self.assertEqual(await self.read_bytes(second, 3), b"two")
                 await second.send(json.dumps({"type": "ping"}))
                 self.assertEqual(json.loads(await second.recv()), {"type": "pong", "in": 6})
                 self.assertTrue((await self.request("list"))["sessions"][0]["attached"])
+
+    async def test_parallel_output_and_promotion_keep_the_same_pty(self) -> None:
+        script = "stty raw -echo && printf 'ready' && exec cat"
+        with self.fake_ssh(script):
+            first, ready = await self.open_resumable(script)
+            self.assertEqual(ready["multipath"], 1)
+            self.assertEqual(await self.read_bytes(first, 5), b"ready")
+            lane_request = {"type": "lane", "v": 1, "session": ready["session"], "resume": ready["resume"], "offset": 5}
+            async with self.secure_connection() as lane:
+                await lane.send(json.dumps(lane_request))
+                self.assertEqual(json.loads(await lane.recv()), {"type": "lane-ready", "v": 1, "offset": 5})
+                async with self.secure_connection() as duplicate:
+                    await duplicate.send(json.dumps(lane_request))
+                    self.assertEqual(json.loads(await duplicate.recv())["code"], "busy")
+                await first.send(b"one")
+                self.assertEqual(await self.read_bytes(first, 3), b"one")
+                self.assertEqual(await lane.recv(), (5).to_bytes(8, "big") + b"one")
+                await lane.send(json.dumps({"type": "lane-ack", "offset": 8, "ping": True}))
+                self.assertEqual(json.loads(await lane.recv()), {"type": "lane-pong"})
+                first.transport.abort()
+                await lane.send(self.resume(ready, 8))
+                self.assertEqual(json.loads(await lane.recv())["in"], 3)
+                await lane.send(b"two")
+                self.assertEqual(await self.read_bytes(lane, 3), b"two")
+                await lane.send(json.dumps({"type": "ping"}))
+                self.assertEqual(json.loads(await lane.recv()), {"type": "pong", "in": 6})
 
     async def test_resume_takes_over_a_stale_connection(self) -> None:
         script = "stty raw -echo && printf 'ready' && exec cat"
