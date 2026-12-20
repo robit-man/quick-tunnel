@@ -2,11 +2,12 @@ import io
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 from PIL import Image, ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from cloudflared_quick_tunnel_screen import FrameEncoder
+from cloudflared_quick_tunnel_screen import DesktopStream, FrameEncoder
 
 
 class FrameEncoderTests(unittest.TestCase):
@@ -56,3 +57,43 @@ class FrameEncoderTests(unittest.TestCase):
         meta, data = encoder.encode(second, 75, None)
         self.assertEqual(meta, {})
         self.assertEqual(Image.open(io.BytesIO(data)).size, first.size)
+
+
+class DesktopStreamTests(unittest.TestCase):
+    @patch("cloudflared_quick_tunnel_screen.packet")
+    @patch("cloudflared_quick_tunnel_screen.send")
+    @patch("cloudflared_quick_tunnel_screen.time.monotonic")
+    def test_pipelined_frames_stop_at_credit_and_resume_with_fresh_capture(self, clock, send, packet):
+        clock.return_value = 10
+        stream = DesktopStream({"selection": 1, "width": 640, "quality": 76, "window": 2}, FrameEncoder())
+        capture = Mock(side_effect=[Image.new("RGB", (640, 480), color) for color in ("red", "green", "blue", "white")])
+        for now in (10, 10.04, 10.08):
+            clock.return_value = now
+            stream.tick(capture, Mock(), False)
+        self.assertEqual(capture.call_count, 2)
+        self.assertEqual(list(stream.pending), [1, 2])
+        stream.acknowledge({"selection": 2, "seq": 1})
+        self.assertEqual(list(stream.pending), [1, 2])
+        stream.acknowledge({"selection": 1, "seq": 1})
+        stream.tick(capture, Mock(), False)
+        self.assertEqual(list(stream.pending), [2, 3])
+        stream.acknowledge({"selection": 1, "seq": 2, "resync": True})
+        clock.return_value = 10.12
+        stream.tick(capture, Mock(), False)
+        self.assertEqual(send.call_args.args[0]["base"], 0)
+        self.assertEqual(send.call_args.args[0]["selection"], 1)
+        self.assertEqual(packet.call_count, 4)
+
+    @patch("cloudflared_quick_tunnel_screen.packet")
+    @patch("cloudflared_quick_tunnel_screen.send")
+    @patch("cloudflared_quick_tunnel_screen.time.monotonic")
+    def test_idle_heartbeat_has_no_pixel_payload(self, clock, send, packet):
+        clock.return_value = 5
+        stream = DesktopStream({"selection": 1, "width": 640, "quality": 76, "window": 4}, FrameEncoder())
+        capture = Mock(return_value=Image.new("RGB", (640, 480)))
+        stream.tick(capture, Mock(), False)
+        stream.acknowledge({"selection": 1, "seq": 1})
+        clock.return_value = 7
+        stream.tick(capture, Mock(), False)
+        self.assertEqual(send.call_args.args[0], {"type": "desktop-stream-idle", "selection": 1})
+        self.assertEqual(packet.call_count, 1)

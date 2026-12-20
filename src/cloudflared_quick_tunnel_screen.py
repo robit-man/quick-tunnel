@@ -38,6 +38,7 @@ MAX_PIXELS = 4096 * 4096
 TILE_SIZE = 96
 ATLAS_COLUMNS = 8
 MAX_DIRTY_TILES = 64
+STREAM_HEARTBEAT = 1.5
 KEYS = {
     "ArrowLeft": "Left", "ArrowRight": "Right", "ArrowUp": "Up", "ArrowDown": "Down",
     "Enter": "Return", "Backspace": "BackSpace", "PageUp": "Prior", "PageDown": "Next",
@@ -62,7 +63,7 @@ class NoEnrollment(ScreenError):
 
 
 class FrameEncoder:
-    """Keep one raw reference frame for the viewer's acknowledged revision."""
+    """Keep one raw reference frame for the last transmitted revision."""
 
     def __init__(self):
         from PIL import Image, ImageChops
@@ -135,6 +136,119 @@ class FrameEncoder:
         self.sequence += 1
         self.previous, self.quality = image, quality
         return metadata, frame
+
+
+class DesktopStream:
+    """Pace fresh captures with a small, acknowledged frame and byte window."""
+
+    def __init__(self, message, encoder):
+        self.encoder = encoder
+        self.width, self.quality = frame_parameters(message)
+        self.target_quality = self.quality
+        self.selection = message.get("selection")
+        self.window = message.get("window")
+        if type(self.selection) is not int or type(self.window) is not int or not 1 <= self.window <= 4:
+            raise ScreenError("Invalid desktop stream parameters.")
+        self.budget = 128 * 1024 * self.window
+        self.pending = {}
+        self.hidden = message.get("hidden") is True
+        self.next_capture = self.last_change = 0
+        self.next_heartbeat = time.monotonic() + STREAM_HEARTBEAT
+        self.unavailable = False
+        self.blocked = False
+        self.needs_refinement = False
+        self.fast = 0
+
+    def can_capture(self):
+        return not self.blocked and len(self.pending) < self.window and sum(size for size, _ in self.pending.values()) < self.budget
+
+    def timeout(self):
+        deadline = self.next_heartbeat
+        if self.can_capture():
+            deadline = min(deadline, self.next_capture)
+        return min(.25, max(0, deadline - time.monotonic()))
+
+    def acknowledge(self, message):
+        if message.get("selection") != self.selection:
+            return
+        self.hidden = message.get("hidden") is True
+        seq = message.get("seq")
+        if type(seq) is not int or seq not in self.pending:
+            return
+        size, sent = self.pending.pop(seq)
+        self.blocked = False
+        if message.get("resync") is True:
+            self.encoder.reset()
+        # Large frames that take too long to paint consume the window. Small
+        # updates can tolerate a long round trip without sacrificing text quality.
+        elapsed = time.monotonic() - sent
+        if elapsed > .3 and size >= 32 * 1024:
+            self.quality = max(min(40, self.target_quality), self.quality - 7)
+            self.fast = 0
+        elif elapsed < .16 and size >= 32 * 1024:
+            self.fast += 1
+            if self.fast >= 6:
+                self.quality = min(self.target_quality, self.quality + 4)
+                self.fast = 0
+        else:
+            self.fast = 0
+
+    def tick(self, capture, check, wayland):
+        now = time.monotonic()
+        if now >= self.next_capture and self.can_capture():
+            reference = self.encoder.previous, self.encoder.quality, self.encoder.sequence
+            try:
+                image = capture(self.width)
+                metadata, frame = self.encoder.encode(image, self.quality, self.encoder.sequence)
+                if (not frame and image is not None and not self.pending and not self.hidden
+                        and now - self.last_change >= .75 and self.needs_refinement):
+                    # Restore detail once motion stops, including previously
+                    # transmitted low-quality tiles in otherwise static regions.
+                    metadata, frame = self.encoder.encode(image, self.target_quality, 0)
+            except ScreenError as problem:
+                self.report_unavailable(str(problem))
+            except Exception:
+                if wayland:
+                    raise
+                self.report_unavailable("The selected display is unavailable.")
+            else:
+                check()
+                self.unavailable = False
+                if frame:
+                    if self.pending and len(frame) + sum(size for size, _ in self.pending.values()) > self.budget:
+                        # Keep the transmitted reference. When a credit returns,
+                        # capture the current desktop instead of queuing this frame.
+                        self.encoder.previous, self.encoder.quality, self.encoder.sequence = reference
+                        self.blocked = True
+                        return
+                    self.pending[metadata["seq"]] = (len(frame), time.monotonic())
+                    if self.encoder.quality < self.target_quality:
+                        self.needs_refinement = True
+                    elif metadata["base"] == 0:
+                        self.needs_refinement = False
+                    send({"type": "desktop-frame", "bytes": len(frame), "selection": self.selection, **metadata})
+                    packet(b"f", frame)
+                    self.last_change = now
+                    self.next_heartbeat = time.monotonic() + STREAM_HEARTBEAT
+                interval = .75 if self.hidden else 1 / 30 if now - self.last_change < .5 else 1 / 12
+                self.next_capture = max(now + interval, time.monotonic())
+        if time.monotonic() >= self.next_heartbeat:
+            send({"type": "desktop-stream-idle", "selection": self.selection})
+            self.next_heartbeat = time.monotonic() + STREAM_HEARTBEAT
+
+    def report_unavailable(self, message):
+        if not self.unavailable:
+            self.encoder.reset()
+            send({"type": "desktop-unavailable", "message": message, "selection": self.selection})
+            self.unavailable = True
+        self.next_capture = time.monotonic() + .4
+
+
+def frame_parameters(message):
+    width, quality = message.get("width"), message.get("quality")
+    if type(width) is not int or not 360 <= width <= 2560 or type(quality) is not int or not 30 <= quality <= 90:
+        raise ScreenError("Invalid desktop frame parameters.")
+    return width, quality
 
 
 def key_name(code: str) -> str | None:
@@ -558,16 +672,17 @@ class DesktopClipboard:
         send(result)
 
 
-def screen_messages(check, audio):
+def screen_messages(check, audio, timeout):
     pending = bytearray()
     while True:
         record = audio.record.stdout if audio.record else None
         inputs = [sys.stdin.buffer, record] if record else [sys.stdin.buffer]
-        readable, _, _ = select.select(inputs, [], [], .25)
+        readable, _, _ = select.select(inputs, [], [], timeout())
         check()
         if record in readable:
             audio.capture()
         if sys.stdin.buffer not in readable:
+            yield None
             continue
         chunk = sys.stdin.buffer.read1(8192)
         if not chunk:
@@ -582,6 +697,7 @@ def screen_messages(check, audio):
             yield message
         if len(pending) >= 4096:
             raise ScreenError("Invalid desktop message.")
+        yield None
 
 
 def run_screen(screen, settings, audio):
@@ -589,6 +705,8 @@ def run_screen(screen, settings, audio):
     wayland = isinstance(screen, WaylandScreen)
     clipboard = DesktopClipboard(settings, wayland)
     encoder = FrameEncoder()
+    stream = None
+    selection = None
     next_check = 0
 
     def check():
@@ -611,25 +729,38 @@ def run_screen(screen, settings, audio):
     send({"type": "desktop-ready", "backend": settings.get("backend", "x11"),
           "sources": screen.extensions(), "cursor": screen.cursor_available, "control": screen.can_control,
           "keyboardTap": True,
-          "clipboard": clipboard.read is not None, "tileSize": TILE_SIZE,
+          "clipboard": clipboard.read is not None, "tileSize": TILE_SIZE, "stream": 1,
           "audio": audio.playback, "microphone": audio.microphone})
-    for message in screen_messages(check, audio):
+    for message in screen_messages(check, audio, lambda: stream.timeout() if stream else .25):
+        if message is None:
+            if stream:
+                stream.tick(screen.capture, check, wayland)
+            continue
         kind = message["type"]
         if kind in AUDIO_MESSAGES:
             audio.receive(message)
         elif kind == "desktop-list":
             send({"type": "desktop-sources", "sources": screen.extensions()})
         elif kind == "desktop-select":
+            stream = None
             screen.select(message.get("source"))
             encoder.reset()
             selected = {"type": "desktop-selected", "source": message["source"]}
-            if type(message.get("selection")) is int:
-                selected["selection"] = message["selection"]
+            selection = message.get("selection")
+            if type(selection) is int:
+                selected["selection"] = selection
             send(selected)
+        elif kind == "desktop-stream":
+            if type(selection) is not int or message.get("selection") != selection or stream is not None:
+                continue
+            stream = DesktopStream(message, encoder)
+        elif kind == "desktop-stream-ack":
+            if stream:
+                stream.acknowledge(message)
         elif kind == "desktop-frame":
-            width, quality = message.get("width"), message.get("quality")
-            if type(width) is not int or not 360 <= width <= 2560 or type(quality) is not int or not 30 <= quality <= 90:
-                raise ScreenError("Invalid desktop frame parameters.")
+            if stream:
+                continue
+            width, quality = frame_parameters(message)
             try:
                 metadata, frame = encoder.encode(screen.capture(width), quality, message.get("base"))
             except ScreenError as problem:
@@ -665,6 +796,10 @@ def run_screen(screen, settings, audio):
                 if isinstance(text, str) and 0 < len(text) <= 512 and "\0" not in text:
                     screen.text(text)
             screen.flush()
+            if stream and not stream.hidden and kind in ("desktop-pointer", "desktop-key", "desktop-text"):
+                now = time.monotonic()
+                stream.next_capture = min(stream.next_capture, now + 1 / 30)
+                stream.last_change = now
 
 
 def packet(kind: bytes, data: bytes) -> None:
