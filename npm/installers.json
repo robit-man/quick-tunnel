@@ -1,22 +1,22 @@
 {
   "quick-tunnel-amd64.deb": {
-    "size": 96971420,
-    "sha256": "7b837ffb138fe096f76b8eb09f83d5c935a7ec2229724d95a4c2ecb36a0d472d"
+    "size": 96958102,
+    "sha256": "d0515548633a60fae746e5ccfbf5b9e6928e4fc307da79357442182e54246838"
   },
   "quick-tunnel-arm64.deb": {
-    "size": 94194948,
-    "sha256": "b209da2461116d9d0d3716726695697392db0ef2f04e6125902a3b2bbe190942"
+    "size": 94203866,
+    "sha256": "7988e0e561d6251fe7c0c1d31bd1b3288411539b5c4387fa7529ebebe76916ad"
   },
   "quick-tunnel-macos-amd64.pkg": {
-    "size": 88113515,
-    "sha256": "e2968ede72cae90b04dbb4bfc7d7ba2135c4064d72d6fa7a5919423923df6798"
+    "size": 88113695,
+    "sha256": "2ffe51d52d2968417427d81a4e72e9a51b599c341f3bf56d9cce202b1a5968af"
   },
   "quick-tunnel-macos-arm64.pkg": {
-    "size": 82026129,
-    "sha256": "98f7f20d20d6eaf433c71812c26e5c05cfe6be56fd14b1a76bb2b42b75bfb46a"
+    "size": 82029240,
+    "sha256": "c4ac5d65502a7367fe75e5b70913f628b4e5f4f1bbbe56719d4a35213f34ebf5"
   },
   "quick-tunnel-windows-amd64.exe": {
-    "size": 81541965,
-    "sha256": "bba08c00c74c53a9fec831cadf4ac39c54df5503788fe4a87a30ec5db14bc66c"
+    "size": 81554543,
+    "sha256": "f016991ae140ee5d58eac86b48c6121b9c160ed9163713c5bcfb10a15428b459"
   }
 }
