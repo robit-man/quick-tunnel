@@ -11,7 +11,7 @@ import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from cloudflared_quick_tunnel_files import ref, serve_files
+from cloudflared_quick_tunnel_files import CHUNK, UPLOAD_CHUNK, UploadRegistry, ref, serve_files
 
 
 SFTP_SERVER = "/usr/lib/openssh/sftp-server"
@@ -104,6 +104,54 @@ class FileTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await self.work
         self.assertEqual(sorted(path.name for path in self.folder.iterdir()), ["sample.txt"])
+
+    async def test_parallel_chunk_upload_resumes_and_commits_once(self):
+        registry = UploadRegistry()
+        transfer = "a" * 32
+        payload = bytes(range(251)) * ((UPLOAD_CHUNK * 3) // 251 + 1)
+
+        async def start_lane():
+            process = await asyncio.create_subprocess_exec(SFTP_SERVER, "-d", str(self.root),
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+            wire = FixtureWire()
+            task = asyncio.create_task(serve_files(wire, process, os.fsencode(self.folder), registry))
+            async def close():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                if process.returncode is None:
+                    process.terminate()
+                    await process.wait()
+            self.addAsyncCleanup(close)
+            self.assertEqual((await wire.reply())["uploadChunks"], UPLOAD_CHUNK)
+            await wire.request("upload-open", self.folder, transfer=transfer, name="parallel.bin", size=len(payload))
+            opened = await wire.reply()
+            self.assertEqual(opened["type"], "upload-opened")
+            return wire, close, opened
+
+        async def send_chunk(wire, index):
+            await wire.send_request("upload-chunk", transfer=transfer, index=index)
+            chunk = payload[index * UPLOAD_CHUNK:(index + 1) * UPLOAD_CHUNK]
+            for offset in range(0, len(chunk), CHUNK):
+                await wire.inbound.put(chunk[offset:offset + CHUNK])
+            self.assertEqual(await wire.reply(), {"type":"upload-chunk-done", "index":index})
+
+        first, close_first, _ = await start_lane()
+        second, _, _ = await start_lane()
+        await asyncio.gather(send_chunk(first, 2), send_chunk(second, 0))
+        await first.send_request("upload-chunk", transfer=transfer, index=1)
+        await first.inbound.put(payload[UPLOAD_CHUNK:UPLOAD_CHUNK + CHUNK])
+        await asyncio.sleep(.05)
+        await close_first()
+        third, _, opened = await start_lane()
+        import base64
+        self.assertEqual(base64.b64decode(opened["bitmap"])[0] & 7, 5)
+        await asyncio.gather(send_chunk(third, 1), send_chunk(second, 3))
+        await third.send_request("upload-finish", transfer=transfer)
+        self.assertEqual(await third.reply(), {"type":"upload-committed"})
+        self.assertEqual((self.folder / "parallel.bin").read_bytes(), payload)
+        _, _, receipt = await start_lane()
+        self.assertTrue(receipt["committed"])
+        self.assertEqual([item.name for item in self.folder.iterdir()], ["parallel.bin"])
 
     async def test_folder_upload_publishes_nested_files_and_empty_directories(self):
         await self.wire.request("upload-tree", self.folder, name="Project")

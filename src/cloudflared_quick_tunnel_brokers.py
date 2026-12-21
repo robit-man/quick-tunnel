@@ -220,7 +220,7 @@ class Admission:
         if now >= self.window + 1:
             self.attempts = 0
             self.window = now
-        if (len(self.active) >= 8 or self.attempts >= 24 or len(hello) != 48 or
+        if (len(self.active) >= 32 or self.attempts >= 32 or len(hello) != 48 or
                 self.recent.get(hello, 0) > now):
             return False
         self.attempts += 1

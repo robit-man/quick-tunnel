@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cloudflared_quick_tunnel_relay import RelayIdentity, load_identity, publish_network, publish_relay  # noqa: E402
 from cloudflared_quick_tunnel_noise import MAX_MESSAGE, SecureSocket, SecureTransportError, respond  # noqa: E402
 from cloudflared_quick_tunnel_brokers import ESP_FRAME_LIMIT  # noqa: E402
-from cloudflared_quick_tunnel_files import FileError, serve_files  # noqa: E402
+from cloudflared_quick_tunnel_files import FileError, UploadRegistry, open_sftp, serve_files  # noqa: E402
 from cloudflared_quick_tunnel_display import DesktopTunnelPool, desktop_channel  # noqa: E402
 from cloudflared_quick_tunnel_serial import serial_channel, serial_list, serial_path, serial_settings  # noqa: E402
 from cloudflared_quick_tunnel_terminal import (  # noqa: E402
@@ -162,6 +162,30 @@ async def files_for_session(wire: SecureSocket, session: TerminalSession, reques
     if not session.control_path or session.exited or session.ending:
         raise FileError("Sign in to the terminal before browsing files.")
     args = authenticated_ssh(session)
+    if session.file_uploads is None:
+        session.file_uploads = UploadRegistry()
+
+        async def cleanup_uploads():
+            uploads = session.file_uploads
+            uploads.closed = True
+            if not any(not item.committed for item in uploads.uploads.values()):
+                return
+            process = None
+            try:
+                async with asyncio.timeout(4):
+                    process = await asyncio.create_subprocess_exec(
+                        *args, "-s", "--", SSH_HOST, "sftp", stdin=asyncio.subprocess.PIPE,
+                        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+                    await uploads.cleanup(await open_sftp(process))
+            except (OSError, FileError, asyncio.IncompleteReadError, asyncio.TimeoutError):
+                pass
+            finally:
+                if process is not None and process.returncode is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        process.kill()
+                    await process.wait()
+
+        session.file_cleanup = cleanup_uploads
     cwd = request.get("cwd")
     cwd = cwd.encode() if isinstance(cwd, str) and cwd.startswith("/") and "\x00" not in cwd else None
     name = request.get("qtty")
@@ -186,7 +210,7 @@ async def files_for_session(wire: SecureSocket, session: TerminalSession, reques
         *args, "-s", "--", SSH_HOST, "sftp",
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
     )
-    work = asyncio.create_task(serve_files(wire, process, cwd))
+    work = asyncio.create_task(serve_files(wire, process, cwd, session.file_uploads))
     tasks = (work, asyncio.create_task(wire.wait_closed()), asyncio.create_task(session.finished.wait()))
     try:
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -435,6 +459,20 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
         if resumable:
             ready |= {"session": session_id, "resume": session.secret, "files": True, "serial": True,
                       "serialRemote": True, "multipath": 1}
+            async def direct_files(wire):
+                try:
+                    request = control_message(await asyncio.wait_for(wire.recv(), HELLO_TIMEOUT))
+                    if request.get("type") != "files" or owned_session(request, sessions) is not session:
+                        raise ProtocolError("files", "The file offer belongs to another SSH session.")
+                    await files_for_session(wire, session, request)
+                except FileError as error:
+                    await report_error(wire, ProtocolError("files", str(error)))
+                except ProtocolError as error:
+                    await report_error(wire, error)
+                except (ConnectionClosed, SecureTransportError, asyncio.TimeoutError):
+                    pass
+
+            session.upgrade_files = lambda attachment: desktop_tunnels.files(attachment, direct_files)
             if desktop_helper():
                 ready["desktop"] = True
                 session.upgrade_desktop = lambda attachment: desktop_tunnels.upgrade(

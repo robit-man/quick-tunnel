@@ -164,6 +164,7 @@ class Attachment:
         self.desktop_ready = 0
         self.desktop_provider = None
         self.upgrade_task = None
+        self.file_upgrade_task = None
         self.serial_active = False
 
 
@@ -171,6 +172,7 @@ class TerminalSession:
     def __init__(self, user: str, pid: int, fd: int, resumable: bool, on_closed: Callable[[], None]) -> None:
         self.user = user
         self.upgrade_desktop = None
+        self.upgrade_files = None
         self.pid = pid
         self.fd = fd
         self.resumable = resumable
@@ -178,6 +180,8 @@ class TerminalSession:
         self.connected_at = datetime.now(timezone.utc).isoformat()
         self.client_ip: str | None = None
         self.control_path = None  # OpenSSH master socket that forks reuse.
+        self.file_uploads = None
+        self.file_cleanup = None
         self.password_host_key = None
         self.buffer = bytearray()
         self.base = 0  # Absolute output offset of buffer[0].
@@ -305,6 +309,12 @@ class TerminalSession:
             elif kind == "desktop-upgrade-cancel" and self.upgrade_desktop:
                 if attachment.upgrade_task is not None:
                     attachment.upgrade_task.cancel()
+            elif kind == "files-upgrade" and self.upgrade_files:
+                if attachment.file_upgrade_task is None or attachment.file_upgrade_task.done():
+                    attachment.file_upgrade_task = asyncio.create_task(self.upgrade_files(attachment))
+            elif kind == "files-upgrade-cancel" and self.upgrade_files:
+                if attachment.file_upgrade_task is not None:
+                    attachment.file_upgrade_task.cancel()
             else:
                 raise ProtocolError("bad_request", "Expected a terminal resize message")
 
@@ -411,6 +421,8 @@ class TerminalSession:
             attachment.closed.set()
             if attachment.upgrade_task is not None:
                 tasks.append(attachment.upgrade_task)
+            if attachment.file_upgrade_task is not None:
+                tasks.append(attachment.file_upgrade_task)
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -449,6 +461,8 @@ class TerminalSession:
             self._expiry.cancel()
         self._pump.cancel()
         await asyncio.gather(self._pump, return_exceptions=True)
+        if self.file_cleanup:
+            await self.file_cleanup()
         await stop_ssh(self.pid, self.fd)
         self._on_closed()
         self.finished.set()

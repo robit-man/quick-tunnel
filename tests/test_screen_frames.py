@@ -11,6 +11,23 @@ from cloudflared_quick_tunnel_screen import DesktopStream, FrameEncoder
 
 
 class FrameEncoderTests(unittest.TestCase):
+    def test_webp_keeps_large_partial_updates_sparse(self):
+        encoder = FrameEncoder()
+        if not encoder.webp:
+            self.skipTest("Pillow WebP encoder unavailable")
+        first = Image.new("RGB", (1920, 1080), "black")
+        encoder.encode(first, 45, 0, "webp")
+        changed = first.copy()
+        for index in range(90):
+            x, y = index % 20 * 96, index // 20 * 96
+            changed.paste("white", (x + 8, y + 8, x + 26, y + 26))
+        metadata, data = encoder.encode(changed, 45, 1, "webp")
+        self.assertEqual(metadata["base"], 1)
+        self.assertEqual(len(metadata["tiles"]), 90)
+        self.assertEqual(metadata["codec"], "webp")
+        self.assertLess(len(data), len(encoder.jpeg(changed, 76)))
+        self.assertEqual(encoder.encode(changed, 45, 2, "webp"), ({}, b""))
+
     def test_changed_tiles_and_unchanged_pixels(self):
         encoder = FrameEncoder()
         first = Image.new("RGB", (390, 294))

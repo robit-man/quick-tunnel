@@ -38,6 +38,7 @@ MAX_PIXELS = 4096 * 4096
 TILE_SIZE = 96
 ATLAS_COLUMNS = 8
 MAX_DIRTY_TILES = 64
+SPARSE_TILE_LIMIT = 512
 STREAM_HEARTBEAT = 1.5
 KEYS = {
     "ArrowLeft": "Left", "ArrowRight": "Right", "ArrowUp": "Up", "ArrowDown": "Down",
@@ -66,9 +67,10 @@ class FrameEncoder:
     """Keep one raw reference frame for the last transmitted revision."""
 
     def __init__(self):
-        from PIL import Image, ImageChops
+        from PIL import Image, ImageChops, features
 
         self.Image, self.ImageChops = Image, ImageChops
+        self.webp = features.check("webp")
         self.sequence = 0
         self.reset()
 
@@ -85,7 +87,7 @@ class FrameEncoder:
             raise ScreenError("The encoded frame is too large.")
         return frame
 
-    def changed_tiles(self, image):
+    def changed_tiles(self, image, limit=MAX_DIRTY_TILES, fraction=45):
         if self.previous is image:
             return []
         difference = self.ImageChops.difference(self.previous, image)
@@ -103,18 +105,18 @@ class FrameEncoder:
                     continue
                 regions.append((y // TILE_SIZE * columns + x // TILE_SIZE, box))
                 area += (box[2] - x) * (box[3] - y)
-                if len(regions) > MAX_DIRTY_TILES or area * 100 > width * height * 45:
+                if len(regions) > limit or area * 100 > width * height * fraction:
                     return None
         return regions
 
-    def encode(self, image, quality, base):
+    def encode(self, image, quality, base, codec="jpeg", fast_dense=False):
         if image is None:
             return {}, b""
         compatible = self.previous is not None and self.previous.size == image.size
         revision = type(base) is int
         regions = None
         if compatible and revision and base == self.sequence:
-            regions = self.changed_tiles(image)
+            regions = self.changed_tiles(image, SPARSE_TILE_LIMIT, 85) if codec == "webp" and self.webp else self.changed_tiles(image)
             if regions == []:
                 return {}, b""
         elif compatible and not revision and quality == self.quality:
@@ -132,7 +134,24 @@ class FrameEncoder:
             for index, (_, box) in enumerate(regions):
                 output.paste(image.crop(box), (index % columns * TILE_SIZE, index // columns * TILE_SIZE))
             metadata.update(base=self.sequence, tiles=[tile for tile, _ in regions])
-        frame = self.jpeg(output, quality)
+        webp = codec == "webp" and self.webp
+        if webp and fast_dense and output.width * output.height > 256 * 1024:
+            # JPEG's inexpensive encoder is preferable for dense photographic
+            # motion; flat desktop regions remain much smaller with WebP.
+            sample = output.resize((64, 36), self.Image.Resampling.NEAREST)
+            webp = sample.getcolors(128) is not None
+        if webp:
+            compressed = io.BytesIO()
+            # Small flat-colour dirty regions can preserve exact text pixels
+            # at a lower cost than a lossy full-screen JPEG.
+            lossless = output.width * output.height <= 2 * 1024 * 1024 and output.getcolors(256) is not None
+            output.save(compressed, "WEBP", quality=quality, method=1 if lossless else 0, lossless=lossless)
+            frame = compressed.getvalue()
+            if len(frame) > MAX_FRAME:
+                raise ScreenError("The encoded frame is too large.")
+            metadata["codec"] = "webp"
+        else:
+            frame = self.jpeg(output, quality)
         self.sequence += 1
         self.previous, self.quality = image, quality
         return metadata, frame
@@ -145,11 +164,15 @@ class DesktopStream:
         self.encoder = encoder
         self.width, self.quality = frame_parameters(message)
         self.target_quality = self.quality
+        self.target_width = self.width
+        self.codec = "webp" if message.get("codec") == "webp" and encoder.webp else "jpeg"
+        limit = message.get("maxBytes")
+        self.max_bytes = limit if self.codec == "webp" and type(limit) is int and 16384 <= limit <= 512 * 1024 else None
         self.selection = message.get("selection")
         self.window = message.get("window")
         if type(self.selection) is not int or type(self.window) is not int or not 1 <= self.window <= 4:
             raise ScreenError("Invalid desktop stream parameters.")
-        self.budget = 128 * 1024 * self.window
+        self.budget = (self.max_bytes or 128 * 1024) * self.window
         self.pending = {}
         self.hidden = message.get("hidden") is True
         self.next_capture = self.last_change = 0
@@ -158,6 +181,7 @@ class DesktopStream:
         self.blocked = False
         self.needs_refinement = False
         self.fast = 0
+        self.slow = 0
 
     def can_capture(self):
         return not self.blocked and len(self.pending) < self.window and sum(size for size, _ in self.pending.values()) < self.budget
@@ -182,16 +206,43 @@ class DesktopStream:
         # Large frames that take too long to paint consume the window. Small
         # updates can tolerate a long round trip without sacrificing text quality.
         elapsed = time.monotonic() - sent
-        if elapsed > .3 and size >= 32 * 1024:
-            self.quality = max(min(40, self.target_quality), self.quality - 7)
+        if elapsed > (.22 if self.max_bytes else .3) and size >= (16 if self.max_bytes else 32) * 1024:
+            self.quality = max(min(32 if self.max_bytes else 40, self.target_quality), self.quality - 8)
             self.fast = 0
-        elif elapsed < .16 and size >= 32 * 1024:
+            self.slow += 1
+            if self.max_bytes and self.slow >= 3 and self.width > 640:
+                self.width = max(640, int(self.width * .85))
+                self.slow = 0
+        elif elapsed < .16 and size >= 16 * 1024:
             self.fast += 1
+            self.slow = 0
             if self.fast >= 6:
                 self.quality = min(self.target_quality, self.quality + 4)
+                if self.max_bytes and self.quality >= self.target_quality and self.width < self.target_width:
+                    self.width = min(self.target_width, int(self.width * 1.12))
                 self.fast = 0
         else:
             self.fast = 0
+
+    def encode(self, image, reference, quality=None, base=None):
+        quality = self.quality if quality is None else quality
+        base = self.encoder.sequence if base is None else base
+        metadata, frame = self.encoder.encode(image, quality, base, self.codec, bool(self.max_bytes))
+        if not self.max_bytes or not frame or len(frame) <= self.max_bytes:
+            return metadata, frame
+        self.encoder.previous, self.encoder.quality, self.encoder.sequence = reference
+        quality = max(30, quality - 14)
+        self.quality = min(self.quality, quality)
+        metadata, frame = self.encoder.encode(image, quality, base, self.codec, True)
+        while len(frame) > self.max_bytes and image.width > 480:
+            self.encoder.previous, self.encoder.quality, self.encoder.sequence = reference
+            ratio = max(.60, min(.88, (self.max_bytes / len(frame)) ** .5))
+            width = max(360, int(image.width * ratio))
+            height = max(1, round(image.height * width / image.width))
+            self.width = min(self.width, width)
+            image = image.resize((width, height), self.encoder.Image.Resampling.BILINEAR)
+            metadata, frame = self.encoder.encode(image, quality, 0, self.codec, True)
+        return metadata, frame
 
     def tick(self, capture, check, wayland):
         now = time.monotonic()
@@ -199,12 +250,16 @@ class DesktopStream:
             reference = self.encoder.previous, self.encoder.quality, self.encoder.sequence
             try:
                 image = capture(self.width)
-                metadata, frame = self.encoder.encode(image, self.quality, self.encoder.sequence)
+                metadata, frame = self.encode(image, reference)
                 if (not frame and image is not None and not self.pending and not self.hidden
-                        and now - self.last_change >= .75 and self.needs_refinement):
+                        and now - self.last_change >= (1.25 if self.max_bytes else .75) and self.needs_refinement):
                     # Restore detail once motion stops, including previously
                     # transmitted low-quality tiles in otherwise static regions.
-                    metadata, frame = self.encoder.encode(image, self.target_quality, 0)
+                    metadata, frame = self.encoder.encode(image, self.target_quality, 0, self.codec, bool(self.max_bytes))
+                    if self.max_bytes and len(frame) > self.max_bytes:
+                        self.encoder.previous, self.encoder.quality, self.encoder.sequence = reference
+                        self.needs_refinement = False
+                        metadata, frame = {}, b""
             except ScreenError as problem:
                 self.report_unavailable(str(problem))
             except Exception:
@@ -730,6 +785,7 @@ def run_screen(screen, settings, audio):
           "sources": screen.extensions(), "cursor": screen.cursor_available, "control": screen.can_control,
           "keyboardTap": True,
           "clipboard": clipboard.read is not None, "tileSize": TILE_SIZE, "stream": 1,
+          "codecs": ["webp", "jpeg"] if encoder.webp else ["jpeg"], "tileLimit": SPARSE_TILE_LIMIT if encoder.webp else MAX_DIRTY_TILES,
           "audio": audio.playback, "microphone": audio.microphone})
     for message in screen_messages(check, audio, lambda: stream.timeout() if stream else .25):
         if message is None:

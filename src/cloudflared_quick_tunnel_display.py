@@ -158,9 +158,11 @@ def cloudflared_path() -> str | None:
 
 
 class DesktopOffer:
-    def __init__(self, attachment, command):
+    def __init__(self, attachment, command, handler=None):
         self.attachment = attachment
         self.command = command
+        self.handler = handler
+        self.path = "/ws/v2" if handler else "/ws/desktop"
         self.secret = secrets.token_bytes(32)
         self.opened = asyncio.Event()
         self.finished = asyncio.Event()
@@ -182,7 +184,7 @@ class DesktopTunnelPool:
         self.closed = False
 
     async def connect(self, endpoint):
-        if endpoint.path != "/ws/desktop" or not self.pending or self.handshakes >= 24:
+        if endpoint.path not in ("/ws/desktop", "/ws/v2") or not self.pending or self.handshakes >= 24:
             await endpoint.close(1008)
             return
         self.handshakes += 1
@@ -190,7 +192,7 @@ class DesktopTunnelPool:
         try:
             incoming = await asyncio.wait_for(endpoint.recv(), HELLO_TIMEOUT)
             for secret, candidate in self.pending.items():
-                if candidate.attachment.closed.is_set():
+                if candidate.path != endpoint.path or candidate.attachment.closed.is_set():
                     continue
                 try:
                     reply, read_key, write_key = respond(secret, incoming)
@@ -211,7 +213,11 @@ class DesktopTunnelPool:
             self.handshakes -= 1
         try:
             await endpoint.send(reply)
-            await desktop_channel(SecureSocket(endpoint, read_key, write_key), offer.attachment, offer.command)
+            wire = SecureSocket(endpoint, read_key, write_key)
+            if offer.handler:
+                await offer.handler(wire)
+            else:
+                await desktop_channel(wire, offer.attachment, offer.command)
         except ConnectionClosed:
             pass
         finally:
@@ -270,7 +276,20 @@ class DesktopTunnelPool:
         return self.hostname, self.tunnel
 
     async def upgrade(self, attachment, command):
-        offer = DesktopOffer(attachment, command)
+        await self.offer(attachment, command)
+
+    async def files(self, attachment, handler):
+        # Share the already connected (or provisioning) desktop tunnel. Bulk
+        # uploads can proceed over brokers while it becomes available.
+        connected = self.hostname and self.tunnel and self.tunnel.returncode is None
+        if not connected and (self.start_task is None or self.start_task.done()):
+            await attachment.websocket.send(json.dumps({"type":"files-upgrade-unavailable", "retryAfter":15}))
+            return
+        await self.offer(attachment, None, handler)
+
+    async def offer(self, attachment, command, handler=None):
+        kind = "files" if handler else "desktop"
+        offer = DesktopOffer(attachment, command, handler)
         tasks = []
         try:
             hostname, tunnel = await self.ensure()
@@ -280,18 +299,18 @@ class DesktopTunnelPool:
                 raise OSError("Too many pending desktop offers")
             self.pending[offer.secret] = offer
             token = base64.urlsafe_b64encode(offer.secret).rstrip(b"=").decode("ascii")
-            await attachment.websocket.send(json.dumps({"type": "desktop-offer", "host": hostname, "key": token}))
+            await attachment.websocket.send(json.dumps({"type": kind + "-offer", "host": hostname, "key": token}))
             tasks = [asyncio.create_task(tunnel.wait()), asyncio.create_task(attachment.closed.wait()),
                      asyncio.create_task(offer.finished.wait()), asyncio.create_task(offer.opened.wait())]
             done, _ = await asyncio.wait(tasks, timeout=30, return_when=asyncio.FIRST_COMPLETED)
             if tasks[3] in done:
                 await asyncio.wait(tasks[:3], return_when=asyncio.FIRST_COMPLETED)
             elif not attachment.closed.is_set():
-                await attachment.websocket.send(json.dumps({"type": "desktop-upgrade-unavailable"}))
+                await attachment.websocket.send(json.dumps({"type": kind + "-upgrade-unavailable"}))
         except (OSError, asyncio.TimeoutError, ConnectionClosed) as error:
             if not attachment.closed.is_set():
                 with contextlib.suppress(ConnectionClosed):
-                    notice = {"type": "desktop-upgrade-unavailable"}
+                    notice = {"type": kind + "-upgrade-unavailable"}
                     if isinstance(error, QuickTunnelRateLimited):
                         notice["retryAfter"] = 120
                     await attachment.websocket.send(json.dumps(notice))

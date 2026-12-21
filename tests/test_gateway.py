@@ -101,6 +101,21 @@ class DesktopTunnelPoolTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(allocated, 1)
                 self.assertEqual(offers[0]["host"], offers[1]["host"])
                 self.assertNotEqual(offers[0]["key"], offers[1]["key"])
+                file_attachment, file_inbox = attachment()
+                async def file_handler(wire):
+                    await wire.send(json.dumps({"type":"files-ready"}))
+                    await wire.wait_closed()
+                tasks.append(asyncio.create_task(pool.files(file_attachment, file_handler)))
+                file_offer = json.loads(await asyncio.wait_for(file_inbox.get(), 2))
+                self.assertEqual(file_offer["type"], "files-offer")
+                self.assertEqual(file_offer["host"], offers[0]["host"])
+                self.assertNotIn(file_offer["key"], [offer["key"] for offer in offers])
+                self.assertEqual(allocated, 1)
+                async with connect(f"ws://127.0.0.1:{port}/ws/v2") as wire:
+                    noise = reference_initiator(file_offer["key"])
+                    await wire.send(noise.write_message())
+                    self.assertEqual(noise.read_message(await wire.recv()), b"")
+                    self.assertEqual(json.loads(await NoiseClient(wire, noise).recv())["type"], "files-ready")
                 url = f"ws://127.0.0.1:{port}/ws/desktop"
                 for offer, command in zip(offers, ("first", "second")):
                     async with connect(url) as wire:

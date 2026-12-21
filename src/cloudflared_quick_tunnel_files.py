@@ -20,6 +20,8 @@ from cloudflared_quick_tunnel_terminal import control_message
 
 CHUNK = 64 * 1024
 WINDOW = 2 * 1024 * 1024
+UPLOAD_CHUNK = 256 * 1024
+UPLOAD_ID = re.compile(r"[a-f0-9]{32}")
 EOF = 1
 STATUS, HANDLE, DATA, NAME, ATTRS = 101, 102, 103, 104, 105
 
@@ -206,6 +208,152 @@ class Sftp:
                     await self.request(13, string(temporary))
 
 
+class ChunkUpload:
+    def __init__(self, target, temporary, size):
+        self.target, self.temporary, self.size = target, temporary, size
+        self.count = (size + UPLOAD_CHUNK - 1) // UPLOAD_CHUNK
+        self.bitmap = bytearray((self.count + 7) // 8)
+        self.completed = 0
+        self.busy = set()
+        self.committed = self.cancelled = False
+        self.lock = asyncio.Lock()
+
+    def has(self, index):
+        return bool(self.bitmap[index // 8] & (1 << (index % 8)))
+
+    def mark(self, index):
+        if not self.has(index):
+            self.bitmap[index // 8] |= 1 << (index % 8)
+            self.completed += 1
+
+
+class UploadRegistry:
+    """Keep acknowledged chunks across auxiliary connections to one SSH session."""
+
+    def __init__(self):
+        self.uploads = {}
+        self.lock = asyncio.Lock()
+        self.closed = False
+
+    def lookup(self, request):
+        transfer = request.get("transfer")
+        record = self.uploads.get(transfer) if isinstance(transfer, str) else None
+        if self.closed or not record or record.cancelled:
+            raise FileError("The upload is no longer available.")
+        return record
+
+    async def open(self, sftp, wire, request):
+        transfer = request.get("transfer")
+        if not isinstance(transfer, str) or not UPLOAD_ID.fullmatch(transfer):
+            raise FileError("Invalid upload identifier.")
+        parent = await sftp.realpath(path_arg(request))
+        target = posixpath.join(parent, upload_name(request.get("name")))
+        size = upload_size(request.get("size"))
+        if size > UPLOAD_CHUNK * (1 << 18):
+            raise FileError("This file exceeds the chunk upload limit.")
+        async with self.lock:
+            if self.closed:
+                raise FileError("The SSH session closed.")
+            record = self.uploads.get(transfer)
+            if record is None:
+                if len(self.uploads) >= 64:
+                    for key, old in list(self.uploads.items()):
+                        if old.committed or old.cancelled:
+                            del self.uploads[key]
+                        if len(self.uploads) < 64:
+                            break
+                if len(self.uploads) >= 64:
+                    raise FileError("Too many pending uploads in this terminal.")
+                try:
+                    await sftp.attrs(target)
+                except FileError as error:
+                    if str(error) != "The path no longer exists.":
+                        raise
+                else:
+                    raise FileError("A file already exists at this upload destination.")
+                temporary = posixpath.join(parent, b".tty-upload-" + secrets.token_hex(16).encode())
+                handle = (await sftp.request(3, string(temporary) + struct.pack(">III", 2 | 8 | 32, 4, 0o600), HANDLE)).string()
+                record = self.uploads[transfer] = ChunkUpload(target, temporary, size)
+                await sftp.request(4, string(handle))
+            elif record.target != target or record.size != size or record.cancelled:
+                raise FileError("The upload identifier belongs to another file.")
+        await message(wire, "upload-opened", chunk=UPLOAD_CHUNK, bitmap=base64.b64encode(record.bitmap).decode("ascii"),
+                      committed=record.committed)
+
+    async def chunk(self, sftp, wire, request):
+        record = self.lookup(request)
+        index = request.get("index")
+        if type(index) is not int or not 0 <= index < record.count:
+            raise FileError("Invalid upload chunk.")
+        duplicate = record.committed or record.has(index)
+        busy = index in record.busy and not duplicate
+        writer = not duplicate and not busy
+        if writer:
+            record.busy.add(index)
+        handle = None
+        try:
+            if writer:
+                handle = (await sftp.request(3, string(record.temporary) + struct.pack(">II", 2, 0), HANDLE)).string()
+            offset = index * UPLOAD_CHUNK
+            remaining = min(UPLOAD_CHUNK, record.size - offset)
+            while remaining:
+                data = await wire.recv()
+                if record.cancelled or self.closed:
+                    raise FileError("The upload was cancelled.")
+                if not isinstance(data, bytes) or not 0 < len(data) <= min(CHUNK, remaining):
+                    raise FileError("Invalid upload chunk data.")
+                if writer:
+                    await sftp.request(6, string(handle) + struct.pack(">Q", offset) + string(data))
+                offset += len(data)
+                remaining -= len(data)
+            if writer:
+                await sftp.request(4, string(handle))
+                handle = None
+                record.mark(index)
+            await message(wire, "upload-chunk-busy" if busy and not record.has(index) else "upload-chunk-done", index=index)
+        finally:
+            try:
+                if handle is not None:
+                    with contextlib.suppress(FileError, OSError, asyncio.IncompleteReadError):
+                        await sftp.request(4, string(handle))
+            finally:
+                if writer:
+                    record.busy.discard(index)
+
+    async def finish(self, sftp, wire, request):
+        record = self.lookup(request)
+        async with record.lock:
+            if not record.committed:
+                if record.completed != record.count or record.busy:
+                    await message(wire, "upload-incomplete", bitmap=base64.b64encode(record.bitmap).decode("ascii"))
+                    return
+                if record.cancelled or self.closed:
+                    raise FileError("The upload was cancelled.")
+                await sftp.request(18, string(record.temporary) + string(record.target))
+                record.committed = True
+        await message(wire, "upload-committed")
+
+    async def cancel(self, sftp, wire, request):
+        record = self.lookup(request)
+        async with record.lock:
+            if not record.committed:
+                record.cancelled = True
+                with contextlib.suppress(FileError):
+                    await sftp.request(13, string(record.temporary))
+        await message(wire, "upload-cancelled")
+
+    async def cleanup(self, sftp):
+        self.closed = True
+        async with self.lock:
+            records = list(self.uploads.values())
+        for record in records:
+            async with record.lock:
+                if not record.committed:
+                    record.cancelled = True
+                    with contextlib.suppress(FileError, OSError, asyncio.IncompleteReadError):
+                        await sftp.request(13, string(record.temporary))
+
+
 def entry(path: bytes, attributes: dict) -> dict:
     mode = attributes.get("mode", 0)
     kind = "folder" if stat.S_ISDIR(mode) else "link" if stat.S_ISLNK(mode) else "file"
@@ -309,11 +457,16 @@ async def upload_tree(wire, sftp: Sftp, parent: bytes, name: bytes) -> None:
                 await sftp.request(operation, string(path))
 
 
-async def serve_files(wire, process, cwd: bytes | None) -> None:
+async def open_sftp(process):
     sftp = Sftp(process)
     packet, version = await asyncio.wait_for(sftp.exchange(struct.pack(">BI", 1, 3)), 8)
     if packet != 2 or version.u32() != 3:
         raise FileError("The SSH server did not offer SFTP v3.")
+    return sftp
+
+
+async def serve_files(wire, process, cwd: bytes | None, uploads=None) -> None:
+    sftp = await open_sftp(process)
     home = await sftp.realpath(b".")
     if cwd:
         try:
@@ -322,12 +475,17 @@ async def serve_files(wire, process, cwd: bytes | None) -> None:
                 cwd = None
         except FileError:
             cwd = None
-    await message(wire, "files-ready", cwd=ref(cwd or home), folders=True)
+    await message(wire, "files-ready", cwd=ref(cwd or home), folders=True,
+                  **({"uploadChunks": UPLOAD_CHUNK, "maxUpload": UPLOAD_CHUNK * (1 << 18)} if uploads is not None else {}))
     while True:
         request = control_message(await wire.recv())
         try:
-            path = path_arg(request)
             kind = request.get("type")
+            if uploads is not None and kind in ("upload-open", "upload-chunk", "upload-finish", "upload-cancel"):
+                await {"upload-open": uploads.open, "upload-chunk": uploads.chunk,
+                       "upload-finish": uploads.finish, "upload-cancel": uploads.cancel}[kind](sftp, wire, request)
+                continue
+            path = path_arg(request)
             if kind == "list":
                 path = await sftp.realpath(path)
                 await message(wire, "directory", path=display(path), ref=ref(path),
