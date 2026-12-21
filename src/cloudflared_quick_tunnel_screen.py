@@ -19,6 +19,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
+from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 
 # The package installs this command in bin and its provider module in libexec.
@@ -157,6 +160,243 @@ class FrameEncoder:
         return metadata, frame
 
 
+@dataclass
+class ContentFrame:
+    metadata: dict
+    payload: bytes
+    image: object
+    reference: object
+    updates: list
+    approximate: set
+
+
+class ScreenContentEncoder:
+    """A native-size reference with exact rectangular updates and progressive detail."""
+
+    TILE = 64
+    MAX_RECTS = 128
+
+    def __init__(self, encoder, deflate):
+        self.encoder = encoder
+        self.Image, self.ImageChops = encoder.Image, encoder.ImageChops
+        self.deflate = deflate
+        self.reset()
+
+    def reset(self):
+        self.reference = None
+        self.approximate = set()
+        self.refine_order = []
+        self.bytes_per_pixel = .18
+
+    def boxes(self, size):
+        width, height = size
+        return [(x, y, min(x + self.TILE, width), min(y + self.TILE, height))
+                for y in range(0, height, self.TILE) for x in range(0, width, self.TILE)]
+
+    def exact_image(self, image, refine=False):
+        output = io.BytesIO()
+        image.save(output, "WEBP", lossless=True, method=3 if refine else 1, quality=70 if refine else 55)
+        best = "webp", output.getvalue()
+        # Small regions can have less overhead as an entropy-coded RGB raster.
+        if self.deflate and image.width * image.height <= 128 * 1024:
+            raw = zlib.compress(image.tobytes(), 6)
+            if len(raw) < len(best[1]):
+                best = "rgb-deflate", raw
+            left = self.ImageChops.offset(image, 1, 0)
+            left.paste((0, 0, 0), (0, 0, 1, image.height))
+            residual = zlib.compress(self.ImageChops.subtract_modulo(image, left).tobytes(), 6)
+            if len(residual) < len(best[1]):
+                best = "rgb-sub", residual
+        return best
+
+    def overview(self, image, budget, quality):
+        # The logical canvas stays native-sized. Only this temporary preview
+        # is rescaled; subsequent updates replace its pixels at full resolution.
+        sample = image.resize((64, 36), self.Image.Resampling.NEAREST)
+        if sample.getcolors(256) is not None:
+            codec, exact = self.exact_image(image)
+            if len(exact) <= budget:
+                return self.full_plan(image, codec, exact, False)
+        width, height = image.size
+        preview_width = min(width, max(360, int((budget / .07 * width / height) ** .5)))
+        quality = max(38, min(65, quality))
+        while True:
+            preview = image if preview_width == width else image.resize(
+                (preview_width, max(1, round(height * preview_width / width))), self.Image.Resampling.BILINEAR)
+            output = io.BytesIO()
+            preview.save(output, "JPEG", quality=quality, subsampling=0)
+            payload = output.getvalue()
+            if len(payload) <= budget or preview_width <= 160:
+                return self.full_plan(image, "jpeg", payload, True)
+            preview_width = max(160, int(preview_width * max(.55, min(.85, (budget / len(payload)) ** .5))))
+            quality = max(30, quality - 4)
+
+    def full_plan(self, image, codec, payload, overview):
+        metadata = {"seq":self.encoder.sequence + 1, "base":0, "size":image.size, "codec":codec}
+        if overview:
+            metadata["overview"] = True
+        if codec.startswith("rgb-"):
+            metadata["atlasSize"] = image.size
+        approximate = set(range(len(self.boxes(image.size)))) if overview else set()
+        return ContentFrame(metadata, payload, image, None, [], approximate)
+
+    def scroll_copies(self, image, reference):
+        """Find exact vertically displaced bands, including smooth terminal scrolling."""
+        width, height = image.size
+        copies = []
+        band_width = max(128, (width + 3) // 4)
+        for left in range(0, width, band_width):
+            right = min(left + band_width, width)
+            stride = (right - left) * 3
+            old = reference.crop((left, 0, right, height)).tobytes()
+            new = image.crop((left, 0, right, height)).tobytes()
+            old_rows = [old[y * stride:(y + 1) * stride] for y in range(height)]
+            new_rows = [new[y * stride:(y + 1) * stride] for y in range(height)]
+            positions = {}
+            for index, row in enumerate(old_rows):
+                key = zlib.crc32(row)
+                positions[key] = index if key not in positions else None
+            votes = Counter()
+            for index, row in enumerate(new_rows):
+                candidate = positions.get(zlib.crc32(row))
+                if candidate is not None and 0 < abs(index - candidate) <= height // 2:
+                    votes[index - candidate] += 1
+            if not votes:
+                continue
+            offset, count = votes.most_common(1)[0]
+            if count < 8:
+                continue
+            start = max(offset, 0)
+            stop = min(height, height + offset)
+            y = start
+            while y < stop:
+                if new_rows[y] != old_rows[y - offset]:
+                    y += 1
+                    continue
+                begin = y
+                changed = False
+                while y < stop and new_rows[y] == old_rows[y - offset]:
+                    changed |= new_rows[y] != old_rows[y]
+                    y += 1
+                if changed and y - begin >= 16:
+                    copies.append((left, begin - offset, left, begin, right - left, y - begin))
+                    if len(copies) >= 64:
+                        return copies
+        return copies
+
+    def dirty(self, image, reference, boxes):
+        difference = self.ImageChops.difference(reference, image)
+        bounds = difference.getbbox()
+        if bounds is None:
+            return [], 0
+        rects, area = [], 0
+        for index, (x, y, right, bottom) in enumerate(boxes):
+            if right <= bounds[0] or x >= bounds[2] or bottom <= bounds[1] or y >= bounds[3]:
+                continue
+            changed = difference.crop((x, y, right, bottom)).getbbox()
+            if changed is None:
+                continue
+            rect = (x + changed[0], y + changed[1], x + changed[2], y + changed[3])
+            area += (rect[2] - rect[0]) * (rect[3] - rect[1])
+            rects.append((index, boxes[index] if index in self.approximate else rect))
+        return rects, area
+
+    def pack(self, image, updates, refine):
+        # Tight shelves preserve small glyph/cursor updates without padding
+        # every update to the full tile dimensions.
+        area = sum((r[2] - r[0]) * (r[3] - r[1]) for _, r in updates)
+        width = min(768, max(max(r[2] - r[0] for _, r in updates), int((area * 1.5) ** .5)))
+        x = y = row_height = used_width = 0
+        rects = []
+        for _, (left, top, right, bottom) in sorted(updates, key=lambda pair: pair[1][3] - pair[1][1], reverse=True):
+            w, h = right - left, bottom - top
+            if x and x + w > width:
+                x, y, row_height = 0, y + row_height, 0
+            rects.append((left, top, w, h, x, y))
+            x += w
+            used_width = max(used_width, x)
+            row_height = max(row_height, h)
+        atlas = self.Image.new("RGB", (used_width, y + row_height))
+        for left, top, w, h, x, y in rects:
+            atlas.paste(image.crop((left, top, left + w, top + h)), (x, y))
+        codec, payload = self.exact_image(atlas, refine)
+        return codec, payload, atlas.size, rects, area
+
+    def plan(self, image, budget, quality):
+        if image is None:
+            return None
+        if self.reference is None or self.reference.size != image.size:
+            return self.overview(image, budget, quality)
+        boxes = self.boxes(image.size)
+        reference = self.reference
+        dirty, area = self.dirty(image, reference, boxes)
+        copies = []
+        pixels = image.width * image.height
+        if not self.approximate and len(dirty) >= 20 and area >= pixels * .04:
+            copies = self.scroll_copies(image, reference)
+            if copies:
+                working = reference.copy()
+                for sx, sy, dx, dy, w, h in copies:
+                    working.paste(reference.crop((sx, sy, sx + w, sy + h)), (dx, dy))
+                reference = working
+                dirty, area = self.dirty(image, reference, boxes)
+        # A full-screen scene change needs a fresh, fast base. Ordinary edits
+        # and scroll residuals stay exact, even on the slowest relay.
+        if area > pixels * .60:
+            return self.overview(image, budget, quality)
+        refine = not dirty and not copies
+        if refine:
+            dirty = [(index, boxes[index]) for index in self.refine_order if index in self.approximate]
+        else:
+            dirty.sort(key=lambda pair: (pair[1][2] - pair[1][0]) * (pair[1][3] - pair[1][1]))
+            # A moving cursor or blinking caret must not indefinitely postpone
+            # restoration of the static text around it.
+            if self.approximate and area < pixels * .02:
+                changed = {index for index, _ in dirty}
+                dirty.extend((index, boxes[index]) for index in self.refine_order
+                             if index in self.approximate and index not in changed)
+        metadata = {"seq":self.encoder.sequence + 1, "base":self.encoder.sequence, "size":image.size}
+        if copies:
+            metadata["copies"] = copies
+        if not dirty:
+            return ContentFrame(metadata | {"codec":"copy"}, b"\0", image, reference, [], set(self.approximate)) if copies else None
+        # Budget actual bytes, rather than reducing the resolution of the
+        # screen. Unsupplied rectangles remain dirty for the next credit.
+        area_limit = max(self.TILE ** 2, min(512 * 1024, int(budget / max(.04, self.bytes_per_pixel))))
+        selected, selected_area = [], 0
+        for item in dirty[:self.MAX_RECTS]:
+            rect = item[1]
+            cost = (rect[2] - rect[0]) * (rect[3] - rect[1])
+            if selected and selected_area + cost > area_limit:
+                break
+            selected.append(item)
+            selected_area += cost
+        while selected:
+            codec, payload, atlas_size, rects, packed_area = self.pack(image, selected, refine)
+            self.bytes_per_pixel = .65 * self.bytes_per_pixel + .35 * len(payload) / max(1, packed_area)
+            if len(payload) <= budget or len(selected) == 1:
+                remaining = self.approximate.difference(index for index, _ in selected)
+                metadata.update(codec=codec, atlasSize=atlas_size, rects=rects)
+                return ContentFrame(metadata, payload, image, reference, selected, remaining)
+            selected = selected[:max(1, int(len(selected) * budget / len(payload) * .88))]
+
+    def commit(self, plan):
+        self.encoder.sequence = plan.metadata["seq"]
+        if plan.metadata["base"] == 0:
+            self.reference = plan.image.copy()
+            boxes = self.boxes(plan.image.size)
+            def priority(index):
+                sample = plan.image.crop(boxes[index]).resize((12, 12), self.Image.Resampling.NEAREST)
+                colors = sample.getcolors(40)
+                return 0 if colors and len(colors) > 1 else 1 if colors else 2
+            self.refine_order = sorted(plan.approximate, key=priority)
+        else:
+            self.reference = plan.reference
+            for _, rect in plan.updates:
+                self.reference.paste(plan.image.crop(rect), rect[:2])
+        self.approximate = plan.approximate
+
+
 class DesktopStream:
     """Pace fresh captures with a small, acknowledged frame and byte window."""
 
@@ -168,6 +408,7 @@ class DesktopStream:
         self.codec = "webp" if message.get("codec") == "webp" and encoder.webp else "jpeg"
         limit = message.get("maxBytes")
         self.max_bytes = limit if self.codec == "webp" and type(limit) is int and 16384 <= limit <= 512 * 1024 else None
+        self.content = ScreenContentEncoder(encoder, message.get("deflate") is True) if self.max_bytes and message.get("content") == 1 else None
         self.selection = message.get("selection")
         self.window = message.get("window")
         if type(self.selection) is not int or type(self.window) is not int or not 1 <= self.window <= 4:
@@ -203,6 +444,8 @@ class DesktopStream:
         self.blocked = False
         if message.get("resync") is True:
             self.encoder.reset()
+            if self.content:
+                self.content.reset()
         # Large frames that take too long to paint consume the window. Small
         # updates can tolerate a long round trip without sacrificing text quality.
         elapsed = time.monotonic() - sent
@@ -210,7 +453,7 @@ class DesktopStream:
             self.quality = max(min(32 if self.max_bytes else 40, self.target_quality), self.quality - 8)
             self.fast = 0
             self.slow += 1
-            if self.max_bytes and self.slow >= 3 and self.width > 640:
+            if self.max_bytes and not self.content and self.slow >= 3 and self.width > 640:
                 self.width = max(640, int(self.width * .85))
                 self.slow = 0
         elif elapsed < .16 and size >= 16 * 1024:
@@ -218,7 +461,7 @@ class DesktopStream:
             self.slow = 0
             if self.fast >= 6:
                 self.quality = min(self.target_quality, self.quality + 4)
-                if self.max_bytes and self.quality >= self.target_quality and self.width < self.target_width:
+                if self.max_bytes and not self.content and self.quality >= self.target_quality and self.width < self.target_width:
                     self.width = min(self.target_width, int(self.width * 1.12))
                 self.fast = 0
         else:
@@ -245,6 +488,9 @@ class DesktopStream:
         return metadata, frame
 
     def tick(self, capture, check, wayland):
+        if self.content:
+            self.tick_content(capture, check, wayland)
+            return
         now = time.monotonic()
         if now >= self.next_capture and self.can_capture():
             reference = self.encoder.previous, self.encoder.quality, self.encoder.sequence
@@ -291,9 +537,45 @@ class DesktopStream:
             send({"type": "desktop-stream-idle", "selection": self.selection})
             self.next_heartbeat = time.monotonic() + STREAM_HEARTBEAT
 
+    def tick_content(self, capture, check, wayland):
+        now = time.monotonic()
+        if now >= self.next_capture and self.can_capture():
+            available = min(self.max_bytes, self.budget - sum(size for size, _ in self.pending.values()))
+            if self.pending and available < 16384:
+                self.blocked = True
+                return
+            try:
+                plan = self.content.plan(capture(self.width), available, self.quality)
+            except ScreenError as problem:
+                self.report_unavailable(str(problem))
+            except Exception:
+                if wayland:
+                    raise
+                self.report_unavailable("The selected display is unavailable.")
+            else:
+                check()
+                self.unavailable = False
+                if plan:
+                    if self.pending and len(plan.payload) > available:
+                        self.blocked = True
+                        return
+                    self.content.commit(plan)
+                    self.pending[plan.metadata["seq"]] = (len(plan.payload), time.monotonic())
+                    send({"type":"desktop-frame", "bytes":len(plan.payload), "selection":self.selection, **plan.metadata})
+                    packet(b"f", plan.payload)
+                    self.last_change = now
+                    self.next_heartbeat = time.monotonic() + STREAM_HEARTBEAT
+                interval = .75 if self.hidden else 1 / 30 if now - self.last_change < .5 else 1 / 12
+                self.next_capture = max(now + interval, time.monotonic())
+        if time.monotonic() >= self.next_heartbeat:
+            send({"type":"desktop-stream-idle", "selection":self.selection})
+            self.next_heartbeat = time.monotonic() + STREAM_HEARTBEAT
+
     def report_unavailable(self, message):
         if not self.unavailable:
             self.encoder.reset()
+            if self.content:
+                self.content.reset()
             send({"type": "desktop-unavailable", "message": message, "selection": self.selection})
             self.unavailable = True
         self.next_capture = time.monotonic() + .4
@@ -786,6 +1068,7 @@ def run_screen(screen, settings, audio):
           "keyboardTap": True,
           "clipboard": clipboard.read is not None, "tileSize": TILE_SIZE, "stream": 1,
           "codecs": ["webp", "jpeg"] if encoder.webp else ["jpeg"], "tileLimit": SPARSE_TILE_LIMIT if encoder.webp else MAX_DIRTY_TILES,
+          "content": 1 if encoder.webp else 0,
           "audio": audio.playback, "microphone": audio.microphone})
     for message in screen_messages(check, audio, lambda: stream.timeout() if stream else .25):
         if message is None:

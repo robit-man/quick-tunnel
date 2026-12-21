@@ -1,13 +1,15 @@
 import io
+import random
 import sys
 import unittest
+import zlib
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from cloudflared_quick_tunnel_screen import DesktopStream, FrameEncoder
+from cloudflared_quick_tunnel_screen import DesktopStream, FrameEncoder, ScreenContentEncoder
 
 
 class FrameEncoderTests(unittest.TestCase):
@@ -74,6 +76,88 @@ class FrameEncoderTests(unittest.TestCase):
         meta, data = encoder.encode(second, 75, None)
         self.assertEqual(meta, {})
         self.assertEqual(Image.open(io.BytesIO(data)).size, first.size)
+
+
+class ScreenContentTests(unittest.TestCase):
+    def setUp(self):
+        encoder = FrameEncoder()
+        if not encoder.webp:
+            self.skipTest("Pillow WebP encoder unavailable")
+        self.content = ScreenContentEncoder(encoder, True)
+
+    def apply(self, canvas, plan):
+        meta = plan.metadata
+        atlas = None
+        if meta["codec"].startswith("rgb-"):
+            raw = bytearray(zlib.decompress(plan.payload))
+            width, height = meta["atlasSize"]
+            if meta["codec"] == "rgb-sub":
+                for row in range(height):
+                    for i in range(row * width * 3 + 3, (row + 1) * width * 3):
+                        raw[i] = (raw[i] + raw[i - 3]) % 256
+            atlas = Image.frombytes("RGB", (width, height), bytes(raw))
+        elif meta["codec"] != "copy":
+            atlas = Image.open(io.BytesIO(plan.payload)).convert("RGB")
+        if meta["base"] == 0:
+            canvas = atlas.resize(meta["size"]) if meta.get("overview") else atlas
+        else:
+            previous = canvas.copy()
+            for sx, sy, x, y, w, h in meta.get("copies", []):
+                canvas.paste(previous.crop((sx, sy, sx + w, sy + h)), (x, y))
+            for x, y, w, h, sx, sy in meta.get("rects", []):
+                canvas.paste(atlas.crop((sx, sy, sx + w, sy + h)), (x, y))
+        self.content.commit(plan)
+        return canvas
+
+    def test_budgeted_overview_recovers_every_native_pixel_with_cursor_motion(self):
+        size = (640, 480)
+        image = Image.new("RGB", size, "#20252a")
+        draw = ImageDraw.Draw(image)
+        for y in range(0, 480, 16):
+            draw.text((3, y), f"Terminal output {y:04d}", fill="white")
+        noise = random.Random(12).randbytes(320 * 480 * 3)
+        image.paste(Image.frombytes("RGB", (320, 480), noise), (320, 0))
+        budget = 48 * 1024
+        plan = self.content.plan(image, budget, 38)
+        self.assertTrue(plan.metadata["overview"])
+        self.assertEqual(plan.metadata["size"], size)
+        canvas = self.apply(None, plan)
+        for step in range(100):
+            image.putpixel((10, 10), (step, 255, 0))
+            plan = self.content.plan(image, budget, 38)
+            if plan:
+                self.assertLessEqual(len(plan.payload), budget)
+                canvas = self.apply(canvas, plan)
+            if not self.content.approximate:
+                break
+        self.assertFalse(self.content.approximate)
+        self.assertIsNone(ImageChops.difference(canvas, image).getbbox())
+        self.assertIsNone(self.content.plan(image, budget, 38))
+        image.paste("red", (42, 12, 48, 18))
+        plan = self.content.plan(image, budget, 38)
+        self.assertEqual(plan.metadata["rects"], [(42, 12, 6, 6, 0, 0)])
+        self.assertLess(len(plan.payload), 50)
+        canvas = self.apply(canvas, plan)
+        self.assertIsNone(ImageChops.difference(canvas, image).getbbox())
+
+    def test_scrolling_reuses_exact_previous_pixels(self):
+        size = (640, 480)
+        image = Image.new("RGB", size, "#101418")
+        draw = ImageDraw.Draw(image)
+        for row in range(30):
+            for col in range(4):
+                draw.text((col * 160, row * 16), f"line {row:02d} col {col:02d}", fill="white")
+        budget = 48 * 1024
+        canvas = self.apply(None, self.content.plan(image, budget, 55))
+        while self.content.approximate:
+            canvas = self.apply(canvas, self.content.plan(image, budget, 55))
+        moved = Image.new("RGB", size, "#101418")
+        moved.paste(image.crop((0, 32, 640, 480)), (0, 0))
+        plan = self.content.plan(moved, budget, 55)
+        self.assertTrue(plan.metadata.get("copies"))
+        self.assertLess(len(plan.payload), 2000)
+        canvas = self.apply(canvas, plan)
+        self.assertIsNone(ImageChops.difference(canvas, moved).getbbox())
 
 
 class DesktopStreamTests(unittest.TestCase):
