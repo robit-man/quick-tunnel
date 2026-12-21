@@ -159,8 +159,85 @@ class ScreenContentTests(unittest.TestCase):
         canvas = self.apply(canvas, plan)
         self.assertIsNone(ImageChops.difference(canvas, moved).getbbox())
 
+    @patch("cloudflared_quick_tunnel_screen.time.monotonic")
+    def test_dense_transitions_skip_lossless_work_and_restore_exact_detail(self, clock):
+        size = (1280, 720)
+        budget = 48 * 1024
+        clock.return_value = 10
+        image = Image.new("RGB", size, "#202633")
+        canvas = self.apply(None, self.content.plan(image, budget, 38))
+        for step in range(10):
+            clock.return_value += .025
+            image = Image.new("RGB", size, "white" if step % 2 == 0 else "#202633")
+            draw = ImageDraw.Draw(image)
+            for row in range(0, 720, 20):
+                draw.text((10, row), f"Page {step} line {row}", fill="red")
+            with patch.object(self.content, "exact_image", side_effect=AssertionError("Motion attempted lossless encoding")):
+                plan = self.content.plan(image, budget, 38)
+            self.assertTrue(plan.metadata["motion"])
+            self.assertTrue(plan.metadata["overview"])
+            self.assertEqual(plan.metadata["base"], 0)
+            self.assertEqual(plan.metadata["size"], size)
+            self.assertLessEqual(len(plan.payload), 6 * 1024)
+            self.assertLess(Image.open(io.BytesIO(plan.payload)).width, size[0])
+            canvas = self.apply(canvas, plan)
+        self.assertIsNone(self.content.plan(image, budget, 38))
+        clock.return_value += .15
+        self.assertIsNone(self.content.plan(image, budget, 38, allow_refinement=False))
+        for _ in range(100):
+            plan = self.content.plan(image, budget, 38)
+            if plan is None:
+                break
+            self.assertGreater(plan.metadata["base"], 0)
+            canvas = self.apply(canvas, plan)
+        self.assertFalse(self.content.approximate)
+        self.assertIsNone(ImageChops.difference(canvas, image).getbbox())
+
+    def test_broad_changes_with_identical_background_use_preview(self):
+        size = (1280, 720)
+        budget = 48 * 1024
+        first = Image.new("RGB", size, "#ededed")
+        second = first.copy()
+        for y in range(40, 680, 32):
+            for x in range(40, 1240, 40):
+                ImageDraw.Draw(first).rectangle((x, y, x + 18, y + 12), fill="#303030")
+                ImageDraw.Draw(second).rectangle((x + 20, y + 14, x + 38, y + 26), fill="#303030")
+        # A page change can touch much of the viewport while leaving the pale
+        # background and margins unchanged.
+        self.content.commit(self.content.plan(first, budget, 38))
+        plan = self.content.plan(second, budget, 38)
+        self.assertTrue(plan.metadata["motion"])
+        self.assertLessEqual(len(plan.payload), 6 * 1024)
+
 
 class DesktopStreamTests(unittest.TestCase):
+    @patch("cloudflared_quick_tunnel_screen.packet")
+    @patch("cloudflared_quick_tunnel_screen.send")
+    @patch("cloudflared_quick_tunnel_screen.time.monotonic")
+    def test_refinement_leaves_credit_for_immediate_scene_change(self, clock, send, packet):
+        clock.return_value = 10
+        encoder = FrameEncoder()
+        if not encoder.webp:
+            self.skipTest("Pillow WebP encoder unavailable")
+        stream = DesktopStream({"selection": 1, "width": 640, "quality": 38, "window": 2,
+                                "codec": "webp", "maxBytes": 48 * 1024, "content": 1, "deflate": True}, encoder)
+        first = Image.frombytes("RGB", (640, 480), random.Random(4).randbytes(640 * 480 * 3))
+        capture = Mock(return_value=first)
+        stream.tick(capture, Mock(), False)
+        self.assertTrue(send.call_args.args[0]["overview"])
+        self.assertEqual(list(stream.pending), [1])
+        clock.return_value = 10.04
+        stream.tick(capture, Mock(), False)
+        self.assertEqual(packet.call_count, 1)
+        self.assertEqual(list(stream.pending), [1])
+        capture.return_value = Image.new("RGB", first.size, "white")
+        clock.return_value = 10.08
+        stream.tick(capture, Mock(), False)
+        self.assertEqual(list(stream.pending), [1, 2])
+        self.assertTrue(send.call_args.args[0]["motion"])
+        self.assertLessEqual(send.call_args.args[0]["bytes"], 6 * 1024)
+        self.assertEqual(stream.width, 640)
+
     @patch("cloudflared_quick_tunnel_screen.packet")
     @patch("cloudflared_quick_tunnel_screen.send")
     @patch("cloudflared_quick_tunnel_screen.time.monotonic")
