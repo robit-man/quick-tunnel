@@ -33,7 +33,7 @@ from cloudflared_quick_tunnel_noise import MAX_MESSAGE, SecureSocket, SecureTran
 from cloudflared_quick_tunnel_brokers import ESP_FRAME_LIMIT  # noqa: E402
 from cloudflared_quick_tunnel_files import FileError, serve_files  # noqa: E402
 from cloudflared_quick_tunnel_display import DesktopTunnelPool, desktop_channel  # noqa: E402
-from cloudflared_quick_tunnel_serial import serial_channel  # noqa: E402
+from cloudflared_quick_tunnel_serial import serial_channel, serial_list, serial_path, serial_settings  # noqa: E402
 from cloudflared_quick_tunnel_terminal import (  # noqa: E402
     ProtocolError, TerminalSession, control_message, dimensions, resize, start_ssh,
 )
@@ -151,11 +151,11 @@ def desktop_command(session: TerminalSession, provider: str | None = None) -> li
     return [*authenticated_ssh(session), "--", SSH_HOST, shlex.join(command)]
 
 
-def serial_command(session: TerminalSession) -> list[str]:
+def serial_command(session: TerminalSession, *args: str) -> list[str]:
     helper = [sys.executable, "--tty-serial"] if getattr(sys, "frozen", False) else [
         sys.executable, "-I", str(Path(__file__).with_name("cloudflared_quick_tunnel_serial.py")),
     ]
-    return [*authenticated_ssh(session), "--", SSH_HOST, shlex.join(helper)]
+    return [*authenticated_ssh(session), "--", SSH_HOST, shlex.join([*helper, *args])]
 
 
 async def files_for_session(wire: SecureSocket, session: TerminalSession, request: dict) -> None:
@@ -433,7 +433,8 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
         session.control_path = control
         ready = {"type": "ready", "v": 1}
         if resumable:
-            ready |= {"session": session_id, "resume": session.secret, "files": True, "serial": True, "multipath": 1}
+            ready |= {"session": session_id, "resume": session.secret, "files": True, "serial": True,
+                      "serialRemote": True, "multipath": 1}
             if desktop_helper():
                 ready["desktop"] = True
                 session.upgrade_desktop = lambda attachment: desktop_tunnels.upgrade(
@@ -477,7 +478,7 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
         resize(session.fd, *dimensions(request))
         attachment = session.claim(websocket, offset)
         resumed = {"type": "resumed", "v": 1, "in": session.received, "offset": attachment.position, "serial": True,
-                   "multipath": 1}
+                   "serialRemote": True, "multipath": 1}
         if session.password_host_key:
             resumed |= {"auth": "password", "hostKey": session.password_host_key, "files": True,
                         "desktop": bool(session.upgrade_desktop)}
@@ -521,7 +522,20 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
                 if (not session.attachment or session.exited or session.ending or
                         not session.control_path or not session.control_path.is_socket()):
                     raise ProtocolError("serial", "Finish signing in to the remote terminal first.")
-                await serial_channel(websocket, session.attachment, serial_command(session))
+                mode = request.get("mode", "share")
+                if mode == "list":
+                    await serial_list(websocket, session.attachment, serial_command(session, "list"))
+                elif mode == "remote":
+                    path = request.get("path")
+                    if not serial_path(path):
+                        raise ProtocolError("serial", "Select a remote serial device from the device list.")
+                    settings = serial_settings(request.get("settings"))
+                    await serial_channel(websocket, session.attachment,
+                                         serial_command(session, "open", path, json.dumps(settings)), path)
+                elif mode == "share":
+                    await serial_channel(websocket, session.attachment, serial_command(session))
+                else:
+                    raise ProtocolError("serial", "Invalid serial device direction.")
                 return
             if request.get("type") == "desktop":
                 session = owned_session(request, sessions)
@@ -532,7 +546,7 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
             start = {"resume": resume_session, "fork": fork_session}.get(request.get("type"), open_session)
             session, attachment, header = await start(websocket, request)
             if max_frame == ESP_FRAME_LIMIT:
-                for capability in ("desktop", "files", "serial", "multipath"):
+                for capability in ("desktop", "files", "serial", "serialRemote", "multipath"):
                     header.pop(capability, None)
             await session.serve(attachment, header)
         except ConnectionClosed:

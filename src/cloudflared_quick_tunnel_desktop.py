@@ -333,10 +333,10 @@ class Tray:
 
 
 def main() -> int:
-    if sys.argv[1:] == ["--tty-serial"] and not WINDOWS:
+    if sys.argv[1:2] == ["--tty-serial"] and not WINDOWS:
         from cloudflared_quick_tunnel_serial import main as serial
 
-        return serial()
+        return serial(sys.argv[2:])
     if not WINDOWS and "TTY_ASKPASS_SOCKET" in os.environ:
         from cloudflared_quick_tunnel_askpass import main as askpass
 

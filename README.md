@@ -110,7 +110,7 @@ Upgrading ends active tunnels and browser sessions.
 
 ## Browser serial devices
 
-TTY can forward a browser-selected serial device to a private raw pseudo-terminal on the SSH host. The path appears in the serial dialog and belongs to the authenticated Unix account. The bridge uses the existing encrypted TTY connection and closes with that terminal attachment. Set baud rate and framing in the browser dialog. [TTY serial setup](https://github.com/robit-man/tty#serial-device-passthrough)
+TTY can forward a browser-selected serial device to a private raw pseudo-terminal on the SSH host. Starting with v2.12.20, it can also enumerate and open serial devices attached to the host in a browser serial terminal. Both directions use the authenticated SSH account and encrypted TTY connection. The default remote-device mode preserves the port's current baud rate and framing, with an advanced override in the browser dialog. [TTY serial setup](https://github.com/robit-man/tty#serial-device-passthrough)
 
 ## Update a Linux setup.sh installation
 

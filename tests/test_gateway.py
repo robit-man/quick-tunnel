@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import termios
 import unittest
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -376,6 +377,64 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     os.close(fd)
 
+    async def test_remote_serial_inventory_and_hardware_connection(self):
+        commands = []
+        master_fd, slave_fd = os.openpty()
+        self.addCleanup(os.close, master_fd)
+        self.addCleanup(os.close, slave_fd)
+        device = "/dev/ttyUSB99"
+        actual = os.ttyname(slave_fd)
+        initial = termios.tcgetattr(slave_fd)
+        initial[4:6] = [termios.B9600] * 2
+        termios.tcsetattr(slave_fd, termios.TCSANOW, initial)
+        helper = f"""
+import re, sys
+sys.path.insert(0, {str(ROOT / 'src')!r})
+import cloudflared_quick_tunnel_serial as serial
+serial.serial_devices = lambda: [{{'path': {device!r}, 'available': True}}]
+open_hardware = serial.open_hardware
+serial.HARDWARE = re.compile(r'/dev/pts/[0-9]+')
+serial.open_hardware = lambda path, settings: open_hardware({actual!r}, settings)
+raise SystemExit(serial.main())
+"""
+        def command(_session, *args):
+            return [sys.executable, "-I", "-c", helper, *args]
+
+        with (self.fake_ssh("stty raw -echo && exec cat", commands),
+              patch.object(gateway, "serial_command", side_effect=command),
+              socket.socket(socket.AF_UNIX) as ssh_control):
+            terminal, ready = await self.open_resumable("")
+            self.addAsyncCleanup(terminal.close)
+            self.assertIs(ready["serialRemote"], True)
+            ssh_control.bind(next(arg.split("=", 1)[1] for arg in commands[0][0] if arg.startswith("ControlPath=")))
+            request = {"type": "serial", "v": 1, "session": ready["session"], "resume": ready["resume"]}
+            async with self.secure_connection() as serial:
+                await serial.send(json.dumps(request | {"mode": "list"}))
+                self.assertEqual(json.loads(await serial.recv()),
+                                 {"type": "serial-devices", "devices": [{"path": device, "available": True}]})
+            async with self.secure_connection() as serial:
+                await serial.send(json.dumps(request | {"mode": "remote", "path": "/dev/tty"}))
+                self.assertEqual(json.loads(await serial.recv())["code"], "serial")
+            settings = {"baudRate": 57600, "dataBits": 8, "stopBits": 1, "parity": "none", "flowControl": "none"}
+            for config, speed in ((None, termios.B9600), (settings, termios.B57600)):
+                async with self.secure_connection() as serial:
+                    await serial.send(json.dumps(request | {"mode": "remote", "path": device, "settings": config}))
+                    self.assertEqual(json.loads(await asyncio.wait_for(serial.recv(), 3)), {"type": "serial-ready", "path": device})
+                    self.assertEqual(termios.tcgetattr(slave_fd)[5], speed)
+                    await serial.send(b"\x00\xff\r\n")
+                    self.assertEqual(json.loads(await serial.recv()), {"type": "serial-ack", "bytes": 4})
+                    await asyncio.wait_for(wait_for_fd(master_fd), 3)
+                    self.assertEqual(os.read(master_fd, 4), b"\x00\xff\r\n")
+                    os.write(master_fd, b"\x80\x00\n")
+                    self.assertEqual(await asyncio.wait_for(serial.recv(), 3), b"\x80\x00\n")
+                    await serial.send(json.dumps({"type": "serial-ack", "bytes": 3}))
+                for _ in range(50):
+                    if termios.tcgetattr(slave_fd)[5] == termios.B9600:
+                        await asyncio.sleep(.05)
+                        break
+                    await asyncio.sleep(.02)
+                self.assertEqual(termios.tcgetattr(slave_fd)[5], termios.B9600)
+
     async def test_dropped_socket_resumes_with_missed_output_and_input_count(self) -> None:
         script = "stty raw -echo && printf 'ready' && exec cat"
         with self.fake_ssh(script):
@@ -393,7 +452,8 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             async with self.secure_connection() as second:
                 await second.send(self.resume(ready, 5))
                 resumed = json.loads(await second.recv())
-                self.assertEqual(resumed, {"type": "resumed", "v": 1, "in": 3, "offset": 5, "serial": True, "multipath": 1})
+                self.assertEqual(resumed, {"type": "resumed", "v": 1, "in": 3, "offset": 5, "serial": True,
+                                           "serialRemote": True, "multipath": 1})
                 self.assertEqual(await self.read_bytes(second, 3), b"one")
                 await second.send(b"two")
                 self.assertEqual(await self.read_bytes(second, 3), b"two")
