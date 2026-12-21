@@ -33,14 +33,30 @@ def serial_path(path):
     return isinstance(path, str) and len(path) <= 300 and bool(HARDWARE.fullmatch(path) or DEVICE_ALIAS.fullmatch(path))
 
 
+def serial_target(path):
+    if not serial_path(path):
+        return None
+    target = Path(path).resolve(strict=True)
+    if not HARDWARE.fullmatch(str(target)) or not stat.S_ISCHR(target.stat().st_mode):
+        return None
+    if sys.platform.startswith("linux") and re.fullmatch(r"ttyS[0-9]+", target.name):
+        # The 8250 driver creates placeholder nodes for UARTs that are not installed.
+        try:
+            if (Path("/sys/class/tty") / target.name / "type").read_text().strip() == "0":
+                return None
+        except OSError:
+            pass
+    return target
+
+
 def serial_devices():
     devices = {}
     for pattern in ("serial/by-id/*", "serial/by-path/*", "ttyUSB*", "ttyACM*", "ttyS*", "ttyAMA*",
                     "ttyTHS*", "ttyAP*", "ttyXRUSB*", "ttyCH*", "ttyGS*", "ttyMI*", "rfcomm*", "cu.*"):
         for path in sorted(Path("/dev").glob(pattern)):
             try:
-                target = path.resolve(strict=True)
-                if not serial_path(str(path)) or not HARDWARE.fullmatch(str(target)) or not stat.S_ISCHR(target.stat().st_mode):
+                target = serial_target(str(path))
+                if target is None:
                     continue
                 devices.setdefault(str(target), {"path": str(path), "available": os.access(target, os.R_OK | os.W_OK)})
             except (OSError, RuntimeError):
@@ -61,14 +77,14 @@ def serial_settings(value):
 
 
 def open_hardware(path, settings):
-    if not serial_path(path):
-        raise OSError("Invalid serial device")
-    target = str(Path(path).resolve(strict=True))
     # Only physical/driver serial character devices are addressable.
-    if not HARDWARE.fullmatch(target) or not stat.S_ISCHR(os.stat(target).st_mode):
+    target = serial_target(path)
+    if target is None:
         raise OSError("Invalid serial device")
     fd = os.open(target, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK | os.O_NOFOLLOW)
     try:
+        if not stat.S_ISCHR(os.fstat(fd).st_mode):
+            raise OSError("Invalid serial device")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         original = termios.tcgetattr(fd)
         tty.setraw(fd, termios.TCSANOW)
