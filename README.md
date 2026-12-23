@@ -18,7 +18,7 @@ This command requires Node.js 22 or later.
 npx --yes @robit/quick-tunnel install
 ```
 
-The command selects the installer for your platform, verifies its SHA-256 checksum, and opens the normal system installer. On Debian and Ubuntu, it uses apt to upgrade an existing Quick Tunnel package in place.
+The command selects the installer for your platform, verifies its SHA-256 checksum, and opens the normal system installer. A documentation-only npm wrapper release can pin an existing verified installer release; the download message identifies the actual installer version. On Debian and Ubuntu, it uses apt to upgrade an existing Quick Tunnel package in place.
 
 ### Headless install on Debian or Ubuntu
 
@@ -172,24 +172,44 @@ The tray status and controls are per Unix UID. Two logged-in users can have
 independent endpoints, and neither can inspect or control the other's tunnel
 through the service API.
 
-## CLI
+## Linux CLI — Relay terminal
 
-```bash
+Use the CLI as the Unix user who owns the Relay. The normal TTY connection uses a persistent Relay key and your SSH account on the machine. Enable the local SSH service first.
+
+```sh
+cloudflared-quick-tunnelctl start --relay
 cloudflared-quick-tunnelctl status
-cloudflared-quick-tunnelctl start --port 22
-cloudflared-quick-tunnelctl cycle
-cloudflared-quick-tunnelctl cycle --port 8080
-cloudflared-quick-tunnelctl start --browser
-cloudflared-quick-tunnelctl cycle --browser
-cloudflared-quick-tunnelctl stop
 ```
 
-Add `--json` before or after the subcommand for structured output.
-`status --json` includes attached browser terminals in `browser_sessions`.
-Run `cloudflared-quick-tunnelctl end-session SESSION_ID` to close one of them.
-Browser `start` and `cycle` print the pasteable link. `status --json` includes
-it as `browser_url` while the tunnel is ready. A bare `cycle` keeps the current
-mode and port. Use `--port 22` to switch back to native SSH.
+Get the **current 64-character Relay key** (the address to paste into TTY at `https://tty.pointblankllc.com/`):
+
+```sh
+cloudflared-quick-tunnelctl status --json | python3 -c 'import json,sys; key=json.load(sys.stdin).get("relay_key"); print(key) if key else sys.exit("Relay is not ready")'
+```
+
+Get the current pasteable browser link:
+
+```sh
+cloudflared-quick-tunnelctl status --json | python3 -c 'import json,sys; link=json.load(sys.stdin).get("browser_url"); print(link) if link else sys.exit("Browser link is not ready")'
+```
+
+Both values are connection credentials. The `endpoint` field in Relay mode is a derived routing identifier, distinct from the Relay key accepted by TTY.
+
+| Command | What it does |
+| --- | --- |
+| `cloudflared-quick-tunnelctl start --relay` | Starts or resumes the persistent Relay and prints its browser link once ready. |
+| `cloudflared-quick-tunnelctl status` | Displays the current state, endpoint, and connection mode. |
+| `cloudflared-quick-tunnelctl status --json` | Returns the Relay key, browser link, owner, state, settings, and attached `browser_sessions`. |
+| `cloudflared-quick-tunnelctl ping` | Checks the local broker and reports its version. |
+| `cloudflared-quick-tunnelctl end-session SESSION_ID` | Ends the specified browser session. Obtain its ID from `browser_sessions` in JSON status. |
+| `cloudflared-quick-tunnelctl stop` | Stops your current tunnel and preserves its Relay identity for the next start. |
+| `cloudflared-quick-tunnelctl tray-exit` | Notifies the broker that the current user's tray is exiting. |
+
+Use `--json` before or after a subcommand for structured output. Routine restarts use `stop` followed by `start --relay`. Network changes are handled by Relay reconnection.
+
+The CLI also supports explicit Cloudflare Quick Tunnel modes for compatibility. `start --browser` opens a temporary browser-terminal tunnel, while `start --port PORT` publishes a local TCP service. These modes have temporary tunnel endpoints. A bare `start` defaults to the native SSH TCP mode (port 22); specify `--relay` for the persistent TTY address.
+
+`cycle` deliberately replaces the current endpoint. In Relay mode it retires the existing key and ends active connections; use it only when you intend to revoke the old machine capability.
 
 To connect to an SSH Quick Tunnel from a machine with `cloudflared` installed:
 
@@ -267,11 +287,7 @@ Starting with v2.4.0, the tray’s **Settings** menu has two independently saved
 
 **Stop tunnel** keeps Relay stopped for the current boot and through updates. Turn off **Start Relay terminal at system startup** to keep it off at the next boot or sign-in, too. A Linux Relay can stay running after closing the tray.
 
-```sh
-cloudflared-quick-tunnelctl start --relay
-cloudflared-quick-tunnelctl cycle --relay
-cloudflared-quick-tunnelctl stop
-```
+Use the [Linux CLI commands](#linux-cli--relay-terminal) to start, inspect, and stop Relay mode.
 
 The key and link stay the same across stop and start, network changes, and reinstalls that keep the private state. **Cycle Relay address** generates a new address and key, closes active connections, and retires the old key and link. Stop takes the machine offline and keeps its identity for the next start. Share keys and links through a trusted channel. They grant access to the machine’s SSH login prompt.
 

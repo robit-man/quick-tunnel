@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
-const { name: packageName, version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+const { name: packageName, version, installerVersion = version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 const installers = JSON.parse(readFileSync(new URL("installers.json", import.meta.url), "utf8"));
 const releases = "https://github.com/robit-man/quick-tunnel/releases";
 
@@ -22,7 +22,7 @@ function selectInstaller() {
   const architecture = { x64: "amd64", arm64: "arm64" }[process.arch];
   const name = platform && `${platform[0]}-${architecture}.${platform[1]}`;
   if (!name || !Object.hasOwn(installers, name)) {
-    throw new Error(`There is no installer for ${process.platform}/${process.arch}. See ${releases}/tag/v${version}.`);
+    throw new Error(`There is no installer for ${process.platform}/${process.arch}. See ${releases}/tag/v${installerVersion}.`);
   }
   if (process.platform === "linux") {
     if (!existsSync("/usr/bin/apt")) {
@@ -37,7 +37,7 @@ function selectInstaller() {
 
 async function downloadInstaller(name, destination) {
   const { size, sha256 } = installers[name];
-  const response = await fetch(`${releases}/download/v${version}/${name}`, {
+  const response = await fetch(`${releases}/download/v${installerVersion}/${name}`, {
     signal: AbortSignal.timeout(10 * 60 * 1000),
   });
   if (!response.ok || !response.body) {
@@ -67,7 +67,7 @@ async function install() {
   const directory = await mkdtemp(join(tmpdir(), "quick-tunnel-"));
   const path = join(directory, name);
   try {
-    console.log(`Downloading Quick Tunnel v${version} for ${process.platform}/${process.arch}…`);
+    console.log(`Downloading Quick Tunnel v${installerVersion} for ${process.platform}/${process.arch}…`);
     await downloadInstaller(name, path);
 
     let command = path;
