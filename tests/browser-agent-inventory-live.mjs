@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 
 const chunks = [];
@@ -92,13 +94,30 @@ try {
         const target = await destination.boundingBox();
         await page.mouse.move(source.x + source.width / 2, source.y + source.height / 2);
         await page.mouse.down();
-        await page.mouse.move(target.x + target.width * .85, target.y + target.height / 2, {steps:10});
+        await page.mouse.move(target.x + target.width / 2, target.y + target.height * .88, {steps:10});
         await page.locator('.dock-target[data-highlight="true"]').waitFor();
         await page.mouse.up();
         const chat = destination.getByRole('button', {name:'Agent chat view'});
+        await chat.waitFor();
+        assert.equal(await chat.getAttribute('aria-pressed'), 'false');
+        const terminalInput = destination.locator('.xterm-helper-textarea');
+        await destination.locator('.xterm-screen').click();
+        await terminalInput.focus();
+        await page.keyboard.type('from terminal input');
+        await page.keyboard.press('Enter');
         await chat.click();
-        await destination.getByLabel('Live agent conversation').getByText(`reply to ${provider}`, {exact:false}).first().waitFor();
+        const conversation = destination.getByLabel('Live agent conversation');
+        await conversation.getByText(`reply to ${provider}`, {exact:false}).first().waitFor();
+        await conversation.getByText('received from terminal input', {exact:false}).first().waitFor();
+        await destination.getByLabel('Agent message').fill('from chat input');
+        await destination.getByRole('button', {name:'Send', exact:true}).click();
+        await conversation.getByText('received from chat input', {exact:false}).first().waitFor();
+        const received = await readFile(join(directory, '.received-prompts'), 'utf8');
+        assert.deepEqual(received.trimEnd().split('\n'),
+          [`reply to ${provider}`, 'from terminal input', 'from chat input']);
         await chat.click();
+        await conversation.waitFor({state:'hidden'});
+        await destination.locator('.pane-minimize').click();
       }
     }
   } else {

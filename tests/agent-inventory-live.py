@@ -53,7 +53,10 @@ async def main():
                 '#!/bin/sh\n'
                 'if [ "$1" = --help ]; then printf "Options:\\n  --model <name>  Model name\\n"; exit; fi\n'
                 'printf "Assistant: active in %s with %s %s\\n" "$PWD" "$1" "$2"\n'
-                'while IFS= read -r prompt; do printf "Assistant: received %s\\n" "$prompt"; done\n'
+                'while IFS= read -r prompt; do\n'
+                '  printf "%s\\n" "$prompt" >> .received-prompts\n'
+                '  printf "Assistant: received %s\\n" "$prompt"\n'
+                'done\n'
             )
             agent.chmod(0o700)
             config = work / "sshd_config"
