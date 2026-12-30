@@ -29,6 +29,7 @@ def main():
     if not Path("/.dockerenv").exists() or os.geteuid() != 0:
         raise SystemExit("Run this package fixture as root inside its disposable Docker container.")
     candidate, version, user = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+    baseline = sys.argv[4] if len(sys.argv) > 4 else "2.12.24"
     user_info = pwd.getpwnam(user)
     with candidate.open("rb") as file:
         digest = hashlib.file_digest(file, "sha256").hexdigest()
@@ -81,7 +82,7 @@ def main():
         thread.start()
         try:
             installed, architecture, available = update.available_package()
-            assert installed == "2.12.24" and architecture == "amd64" and available[0] == version
+            assert installed == baseline and architecture == "amd64" and available[0] == version
             update.install_package_automatically()
             installed, _, available = update.available_package()
             assert installed == version and available is None

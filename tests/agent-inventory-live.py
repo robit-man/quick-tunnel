@@ -218,13 +218,14 @@ async def main():
             await collect(fresh, b"Assistant: received reply from the same terminal")
 
             if os.environ.get("TTY_PLAYWRIGHT"):
-                if os.environ.get("TTY_LOCAL_PAGE"):
+                workspace = bool(os.environ.get("TTY_LOCAL_PAGE") or os.environ.get("TTY_AGENT_WORKSPACE_SMOKE"))
+                if workspace:
                     await terminal.send(b"\x1d")
                     await collect(terminal, b"qtty: detached from inventory-fixture")
                 script = Path(__file__).with_name("browser-agent-inventory-live.mjs")
                 browser = await asyncio.create_subprocess_exec("node", str(script), stdin=asyncio.subprocess.PIPE)
                 payload = json.dumps({"url": ws, "token": token, "user": user, "cwd": str(work.resolve()),
-                                      "project": str(project), "workspace": bool(os.environ.get("TTY_LOCAL_PAGE"))}).encode()
+                                      "project": str(project), "workspace": workspace}).encode()
                 try:
                     await asyncio.wait_for(browser.communicate(payload), 55)
                     assert browser.returncode == 0, "Browser inventory fixture failed"
