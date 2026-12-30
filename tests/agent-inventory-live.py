@@ -160,7 +160,7 @@ async def main():
             if os.environ.get("TTY_PLAYWRIGHT"):
                 script = Path(__file__).with_name("browser-agent-inventory-live.mjs")
                 browser = await asyncio.create_subprocess_exec("node", str(script), stdin=asyncio.subprocess.PIPE)
-                payload = json.dumps({"url": ws, "token": token, "user": user}).encode()
+                payload = json.dumps({"url": ws, "token": token, "user": user, "cwd": str(work.resolve())}).encode()
                 try:
                     await asyncio.wait_for(browser.communicate(payload), 55)
                     assert browser.returncode == 0, "Browser inventory fixture failed"

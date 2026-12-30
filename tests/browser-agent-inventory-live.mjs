@@ -44,9 +44,16 @@ try {
   await page.locator('#connect-dialog').waitFor({state:'hidden'});
   const toggle = page.locator('#toggle-sessions');
   if (await toggle.getAttribute('aria-expanded') === 'false') await toggle.click();
-  await page.getByRole('button', {name:'Agents', exact:true}).click();
-  const panel = page.getByRole('dialog', {name:'Agents'});
-  await panel.getByText(/Codex · QTTY inventory-fixture/).waitFor();
+  const agents = page.locator('.sidebar-content > #sidebar-agents');
+  if (await agents.count()) {
+    const row = agents.getByTitle('Codex · ' + fixture.cwd, {exact:true});
+    await row.waitFor();
+    assert.equal(await row.locator('use').getAttribute('href'), '#agent-mark-codex');
+  } else {
+    await page.getByRole('button', {name:'Agents', exact:true}).click();
+    const panel = page.getByRole('dialog', {name:'Agents'});
+    await panel.getByText(/Codex · QTTY inventory-fixture/).waitFor();
+  }
   assert.deepEqual(errors, []);
 } finally {
   for (const gateway of gateways) gateway.close();
