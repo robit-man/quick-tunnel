@@ -17,3 +17,5 @@ npm pack --dry-run
 ```
 
 The mocked downloads verify acceptance of the expected bytes and rejection of size and digest mismatches before a native installer can run. Stage the reviewed tarball under the canary dist-tag once the native and browser acceptance gates pass.
+
+The installer workflow accepts a nonempty `candidate_version` when dispatched against a reviewed branch. It runs the same native build and test matrix and checks the candidate artifacts and uploads their checksum manifest and npm metadata. GitHub release publication is reserved for the tag-triggered workflow with an empty candidate version.

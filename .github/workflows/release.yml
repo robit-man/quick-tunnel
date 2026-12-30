@@ -4,20 +4,38 @@ on:
   push:
     tags: ['v*.*.*']
   workflow_dispatch:
+    inputs:
+      candidate_version:
+        description: Installer version for a build-only candidate
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
 env:
-  VERSION: ${{ github.ref_name }}
+  VERSION: ${{ inputs.candidate_version || github.ref_name }}
 
 jobs:
+  validate:
+    if: github.ref_type == 'tag' || inputs.candidate_version != ''
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Validate native version
+        shell: bash
+        run: |
+          if ! [[ "$VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Expected a native version such as 2.13.0." >&2
+            exit 1
+          fi
+
   verify:
-    if: github.ref_type == 'tag'
+    needs: validate
     uses: ./.github/workflows/ci.yml
 
   linux:
-    if: github.ref_type == 'tag'
+    needs: validate
     strategy:
       matrix:
         include:
@@ -41,7 +59,7 @@ jobs:
           if-no-files-found: error
 
   macos:
-    if: github.ref_type == 'tag'
+    needs: validate
     strategy:
       matrix:
         include:
@@ -69,7 +87,7 @@ jobs:
           if-no-files-found: error
 
   windows:
-    if: github.ref_type == 'tag'
+    needs: validate
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v5
@@ -95,7 +113,30 @@ jobs:
           path: release/*.exe
           if-no-files-found: error
 
+  candidate:
+    if: inputs.candidate_version != ''
+    needs: [verify, linux, macos, windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+      - name: Verify candidate asset integrity
+        run: |
+          python3 packaging/prepare-release.py release
+          python3 packaging/npm-installer-metadata.py release > release/installers.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-installer-candidate-metadata
+          path: |
+            release/SHA256SUMS
+            release/installers.json
+          if-no-files-found: error
+
   publish:
+    if: github.ref_type == 'tag' && inputs.candidate_version == ''
     needs: [verify, linux, macos, windows]
     runs-on: ubuntu-24.04
     permissions:
