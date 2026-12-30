@@ -265,6 +265,7 @@ cat > "$manifest" <<'FILES'
 0644 src/cloudflared_quick_tunnel_qtty_holder.py /usr/local/libexec/cloudflared_quick_tunnel_qtty_holder.py
 0644 src/cloudflared_quick_tunnel_agents.py /usr/local/libexec/cloudflared_quick_tunnel_agents.py
 0644 src/cloudflared_quick_tunnel_agent_terminal.py /usr/local/libexec/cloudflared_quick_tunnel_agent_terminal.py
+0644 src/cloudflared_quick_tunnel_gnome_terminal.py /usr/local/libexec/cloudflared_quick_tunnel_gnome_terminal.py
 0644 src/cloudflared_quick_tunnel_agent_state.py /usr/local/libexec/cloudflared_quick_tunnel_agent_state.py
 0644 src/cloudflared_quick_tunnel_agent_mcp.py /usr/local/libexec/cloudflared_quick_tunnel_agent_mcp.py
 0755 src/cloudflared_quick_tunnel_update.py /usr/local/libexec/cloudflared-quick-tunnel-update

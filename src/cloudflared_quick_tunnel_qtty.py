@@ -441,8 +441,9 @@ def main() -> int:
     commands.add_parser("ls", help="list sessions")
     agents = commands.add_parser("agents", help="show passive agent inventory")
     inventory = agents.add_subparsers(dest="agents_command", required=True)
-    inventory.add_parser("list", help="show agent candidates as JSON").add_argument(
-        "--json", action="store_true", help="emit JSON (the default)")
+    listing = inventory.add_parser("list", help="show agent candidates as JSON")
+    listing.add_argument("--json", action="store_true", help="emit JSON (the default)")
+    listing.add_argument("--gnome", action="store_true", help=argparse.SUPPRESS)
     inventory.add_parser("attach", help="attach to an existing detached QTTY agent").add_argument("session_id")
     inventory.add_parser("options", help="read the installed agent's CLI options").add_argument("runtime")
     inventory.add_parser("workspace", help=argparse.SUPPRESS).add_argument("payload")
@@ -483,7 +484,7 @@ def main() -> int:
         )
 
         if args.agents_command == "list":
-            return print_inventory()
+            return print_inventory(discover_gnome=args.gnome)
         if args.agents_command == "saved":
             home = Path(os.environ.get("FREEHAND_HOME") or Path.home() / ".freehand")
             result = freehand_session_metadata(home / "sessions")
@@ -523,6 +524,10 @@ def main() -> int:
                 from cloudflared_quick_tunnel_agent_terminal import open_screen
 
                 return open_screen(*target, browser=args.agents_command == "workspace")
+            if source == "gnome-x11":
+                from cloudflared_quick_tunnel_gnome_terminal import open_gnome
+
+                return open_gnome(*target)
             name, reference = target
             return int(attach(name, agent_ref=reference) not in ("detached", "exited"))
         except (ValueError, OSError) as error:

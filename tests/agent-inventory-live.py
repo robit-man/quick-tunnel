@@ -10,6 +10,7 @@ import os
 import pwd
 import secrets
 import shlex
+import signal
 import shutil
 import socket
 import subprocess
@@ -52,6 +53,7 @@ async def main():
             agent.write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = --help ]; then printf "Options:\\n  --model <name>  Model name\\n"; exit; fi\n'
+                'printf "%s\\n" "$$" > .fixture-pid\n'
                 'printf "Assistant: active in %s with %s %s\\n" "$PWD" "$1" "$2"\n'
                 'while IFS= read -r prompt; do\n'
                 '  printf "%s\\n" "$prompt" >> .received-prompts\n'
@@ -252,20 +254,55 @@ async def main():
                                env=screen_env, cwd=capture_dirs["screen"], check=True)
                 cleanup.callback(subprocess.run, [screen, "-S", "agent-capture", "-X", "quit"],
                                  env=screen_env, capture_output=True, timeout=3)
+            if os.environ.get("TTY_GNOME_FIXTURE") == "1":
+                folder = capture_dirs["gnome-x11"] = work / "gnome terminal"
+                folder.mkdir()
+                executable = shutil.which("gnome-terminal")
+                if executable is None:
+                    raise RuntimeError("The requested GNOME Terminal fixture needs gnome-terminal")
+                fixture_env = {key: value for key, value in os.environ.items() if key != "GNOME_TERMINAL_SCREEN"}
+                command = [executable, "--window", "--wait", f"--working-directory={folder}", "--",
+                           str(agent), "--model", "gnome-x11 fixture"]
+                with (work / "gnome-window.stderr").open("wb") as log:
+                    window = await asyncio.create_subprocess_exec(*command, env=fixture_env,
+                                                                  stdout=asyncio.subprocess.DEVNULL, stderr=log)
+                cleanup.push_async_callback(stop_process, window)
+                child_file = folder / ".fixture-pid"
+
+                def close_fixture():
+                    try:
+                        pid = int(child_file.read_text())
+                        if os.readlink(f"/proc/{pid}/cwd") == str(folder):
+                            os.kill(pid, signal.SIGTERM)
+                    except (OSError, ValueError):
+                        pass
+
+                cleanup.callback(close_fixture)
+                for _ in range(60):
+                    if child_file.is_file() and child_file.stat().st_size:
+                        break
+                    await asyncio.sleep(.05)
+                else:
+                    raise TimeoutError("The disposable GNOME Terminal did not launch its agent: "
+                                       + (work / "gnome-window.stderr").read_text().strip())
+
             if capture_dirs:
                 capture_channel = await secure()
                 await capture_channel.send(json.dumps(request | {
-                    "requestId": secrets.token_hex(16), "method": "agent.capture.inventory",
+                    "requestId": secrets.token_hex(16), "method": "agent.capture.inventory.v2",
                 }))
                 report = json.loads(await asyncio.wait_for(capture_channel.recv(), 5))
                 for provider, folder in capture_dirs.items():
                     matches = [item for item in report["result"]["sessions"] if item.get("cwd") == str(folder)]
                     assert len(matches) == 1, report
-                    assert matches[0].get("tmux") if provider == "tmux" else matches[0].get("terminalSource") == "screen"
+                    assert matches[0].get("tmux") if provider == "tmux" else matches[0].get("terminalSource") == provider
                     captured = await fork_agent({"id": matches[0]["id"]})
                     await collect(captured, f"{provider} fixture".encode())
                     await captured.send(f"reply to {provider}\r".encode())
                     await collect(captured, f"received reply to {provider}".encode())
+                    if provider == "gnome-x11":
+                        await captured.send('{"type":"bye"}')
+                        await captured.wire.wait_closed()
                 if tmux:
                     assert subprocess.check_output([*client, "display-message", "-p", "#{pane_id}"]) == active
 

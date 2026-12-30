@@ -100,6 +100,7 @@ try {
         const chat = destination.getByRole('button', {name:'Agent chat view'});
         await chat.waitFor();
         assert.equal(await chat.getAttribute('aria-pressed'), 'false');
+        assert.equal(await destination.getAttribute('data-desktop'), null);
         const terminalInput = destination.locator('.xterm-helper-textarea');
         await destination.locator('.xterm-screen').click();
         await terminalInput.focus();

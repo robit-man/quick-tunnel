@@ -64,6 +64,7 @@ grep -- '--auto-package' usr/lib/systemd/system/cloudflared-quick-tunnel-auto-up
 test -x usr/libexec/quick-tunnel-vault-key
 test -f usr/libexec/cloudflared_quick_tunnel_agents.py
 test -f usr/libexec/cloudflared_quick_tunnel_agent_terminal.py
+test -f usr/libexec/cloudflared_quick_tunnel_gnome_terminal.py
 test -f usr/libexec/cloudflared_quick_tunnel_agent_state.py
 test -f usr/libexec/cloudflared_quick_tunnel_agent_mcp.py
 test -x usr/bin/qtty

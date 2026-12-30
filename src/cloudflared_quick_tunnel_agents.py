@@ -51,6 +51,7 @@ RESUME_SECRET = re.compile(r"[A-Za-z0-9_-]{43}")
 METHOD = "agent.inventory.get"
 WORKSPACE_INVENTORY = "agent.workspace.inventory"
 CAPTURE_INVENTORY = "agent.capture.inventory"
+GNOME_INVENTORY = "agent.capture.inventory.v2"
 OPTIONS_METHOD = "agent.launch.options"
 MAX_OPTIONS_REPLY = 65536
 ERRORS = {
@@ -271,7 +272,7 @@ def read_proc(directory: int, name: str) -> bytes:
 
 def process_observation(path: str, pid: str, boot_id: str, uid: int,
                         qtty: dict[int, str], tmux: dict[int, dict] | None = None,
-                        *, discover_screen: bool = True) -> dict | None:
+                        *, discover_screen: bool = True, discover_gnome: bool = False) -> dict | None:
     directory = None
     try:
         # Keep reads tied to one process incarnation, even when the kernel reuses a PID.
@@ -310,6 +311,12 @@ def process_observation(path: str, pid: str, boot_id: str, uid: int,
 
             if screen_terminal(leader):
                 result["terminalSource"] = "screen"
+        if (discover_gnome and fields[2] == fields[5]
+                and not any(key in result for key in ("qtty", "tmux", "terminalSource"))):
+            from cloudflared_quick_tunnel_gnome_terminal import SOURCE, gnome_terminal
+
+            if gnome_terminal(leader, int(fields[4])):
+                result["terminalSource"] = SOURCE
         try:
             cwd = os.readlink("cwd", dir_fd=directory)
             if (cwd.startswith("/") and len(cwd.encode("utf-8")) <= 256
@@ -325,7 +332,8 @@ def process_observation(path: str, pid: str, boot_id: str, uid: int,
             os.close(directory)
 
 
-def snapshot(proc: Path = Path("/proc"), *, qtty: dict[int, str] | None = None, locate: str | None = None) -> dict:
+def snapshot(proc: Path = Path("/proc"), *, qtty: dict[int, str] | None = None, locate: str | None = None,
+             discover_gnome: bool = False) -> dict:
     uid = os.getuid()
     boot_id = (proc / "sys/kernel/random/boot_id").read_text().strip()
     if qtty is None:
@@ -343,7 +351,7 @@ def snapshot(proc: Path = Path("/proc"), *, qtty: dict[int, str] | None = None, 
                 break
             if not entry.name.isdecimal():
                 continue
-            observation = process_observation(entry.path, entry.name, boot_id, uid, qtty, tmux)
+            observation = process_observation(entry.path, entry.name, boot_id, uid, qtty, tmux, discover_gnome=discover_gnome)
             if observation is None:
                 continue
             if locate is not None:
@@ -369,7 +377,7 @@ def agent_attachment(session_id: str):
     if not REQUEST_ID.fullmatch(session_id) or not supported() or not own_account() or not discovery_enabled():
         raise ValueError("Agent attachment is unavailable for this account")
     bindings = qtty_bindings(qtty_control_socket(os.getuid()))
-    observed = snapshot(qtty={pid: name for pid, (name, _) in bindings.items()}, locate=session_id)
+    observed = snapshot(qtty={pid: name for pid, (name, _) in bindings.items()}, locate=session_id, discover_gnome=True)
     if not observed["sessions"]:
         raise ValueError("The agent process is no longer available")
     row = observed["sessions"][0]
@@ -397,10 +405,25 @@ def agent_attachment(session_id: str):
         screen = screen_terminal(int(fields[3]))
         if screen and live():
             return "screen", (screen,)
-    raise ValueError("The agent terminal is unavailable. Open its desktop window in TTY.")
+    if row.get("terminalSource") == "gnome-x11":
+        from cloudflared_quick_tunnel_gnome_terminal import gnome_terminal
+
+        initial = (path / "stat").read_text().rsplit(") ", 1)[1].split()
+        terminal = gnome_terminal(int(initial[3]), int(initial[4]))
+
+        def foreground():
+            if not live():
+                return False
+            with (path / "stat").open() as status:
+                fields = status.read().rsplit(") ", 1)[1].split()
+            return fields[3:5] == initial[3:5] and fields[2] == fields[5]
+
+        if terminal and foreground():
+            return "gnome-x11", (terminal, foreground)
+    raise ValueError("The agent's terminal is no longer available for attachment.")
 
 
-def local_inventory() -> tuple[dict | None, str | None]:
+def local_inventory(*, discover_gnome: bool = False) -> tuple[dict | None, str | None]:
     if not supported() or not own_account():
         return None, "UNSUPPORTED"
     if not discovery_enabled():
@@ -408,7 +431,7 @@ def local_inventory() -> tuple[dict | None, str | None]:
     from cloudflared_quick_tunnel_agent_state import reconcile
 
     try:
-        return reconcile(snapshot()), None
+        return reconcile(snapshot(discover_gnome=discover_gnome)), None
     except (OSError, ValueError, sqlite3.Error):
         return None, "UNAVAILABLE"
 
@@ -488,7 +511,7 @@ def freehand_record(directory: int, native_id: str) -> dict | None:
             "createdAt": timestamp.isoformat(), "status": "saved"}
 
 
-def print_inventory() -> int:
-    result, error = local_inventory()
+def print_inventory(*, discover_gnome: bool = False) -> int:
+    result, error = local_inventory(discover_gnome=discover_gnome)
     print(json.dumps({"error": error} if error else {"result": result}, ensure_ascii=False))
     return int(error is not None)

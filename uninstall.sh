@@ -40,6 +40,7 @@ rm -f \
     /usr/local/libexec/cloudflared_quick_tunnel_qtty_holder.py \
     /usr/local/libexec/cloudflared_quick_tunnel_agents.py \
     /usr/local/libexec/cloudflared_quick_tunnel_agent_terminal.py \
+    /usr/local/libexec/cloudflared_quick_tunnel_gnome_terminal.py \
     /usr/local/libexec/cloudflared_quick_tunnel_agent_state.py \
     /usr/local/libexec/cloudflared_quick_tunnel_agent_mcp.py \
     /usr/local/bin/qtty \

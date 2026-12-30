@@ -402,8 +402,13 @@ started directly on the host under the signed-in SSH account. A tmux or
 Screen attachment keeps the original client connected and uses the
 multiplexer's own detach key to return to the picker. Press R to refresh.
 Tmux discovery includes the default and named servers in the user's
-standard tmux socket directory. For ordinary graphical terminal windows,
-use the Desktop viewer to control the existing window.
+standard tmux socket directory.
+
+Agent rows can also open the selected tab in an existing GNOME Terminal
+window on Linux X11. TTY mirrors the live terminal text and sends keyboard
+input to the same running agent. Chat uses that terminal connection too.
+Quick Tunnel uses GNOME accessibility for text and may focus the host window
+when sending keystrokes. Keep the agent's tab selected inside its window.
 
 The same sessions work over normal SSH:
 
