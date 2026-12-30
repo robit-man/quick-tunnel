@@ -418,6 +418,11 @@ def main() -> int:
     inventory.add_parser("list", help="show agent candidates as JSON").add_argument(
         "--json", action="store_true", help="emit JSON (the default)")
     inventory.add_parser("attach", help="attach to an existing detached QTTY agent").add_argument("session_id")
+    mcp = commands.add_parser("mcp", help="access the local agent inventory over MCP")
+    mcp_commands = mcp.add_subparsers(dest="mcp_command", required=True)
+    mcp_commands.add_parser("serve", help="serve MCP over stdio").add_argument("--stdio", action="store_true", required=True)
+    mcp_commands.add_parser("allow-inventory", help="allow read-only inventory for local MCP clients")
+    mcp_commands.add_parser("revoke-inventory", help="revoke read-only inventory for local MCP clients")
     cwd = commands.add_parser("cwd", help="show the current directory for a session as JSON")
     cwd.add_argument("name")
     new = commands.add_parser("new", help="start a session and attach to it")
@@ -451,6 +456,12 @@ def main() -> int:
         except (ValueError, OSError) as error:
             print(f"qtty: {error}", file=sys.stderr)
             return 1
+    if args.command == "mcp":
+        from cloudflared_quick_tunnel_agent_mcp import serve_stdio, set_inventory_access
+
+        if args.mcp_command == "serve":
+            return serve_stdio()
+        return set_inventory_access(args.mcp_command == "allow-inventory")
     if args.command == "cwd":
         directory = next((item.get("cwd") for item in sessions() if item["name"] == args.name), None)
         if directory is None:

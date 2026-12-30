@@ -66,6 +66,11 @@ jobs:
           sudo install -d -m 0755 /run/sshd
           "$RUNNER_TEMP/test-env/bin/python" tests/agent-inventory-live.py
 
+      - name: Verify local inventory with a standard MCP client
+        run: |
+          npm install --prefix "$RUNNER_TEMP/tty-mcp-client" --ignore-scripts --no-save --no-audit --no-fund @modelcontextprotocol/sdk@1.32.2
+          TTY_MCP_CLIENT_MODULES="$RUNNER_TEMP/tty-mcp-client/node_modules" node tests/mcp-inventory-live.mjs
+
       - name: Validate Python syntax
         run: python3 -m py_compile src/*.py
 

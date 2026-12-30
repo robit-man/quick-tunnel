@@ -64,10 +64,14 @@ grep -- '--auto-package' usr/lib/systemd/system/cloudflared-quick-tunnel-auto-up
 test -x usr/libexec/quick-tunnel-vault-key
 test -f usr/libexec/cloudflared_quick_tunnel_agents.py
 test -f usr/libexec/cloudflared_quick_tunnel_agent_state.py
+test -f usr/libexec/cloudflared_quick_tunnel_agent_mcp.py
 test -x usr/bin/qtty
 if [[ $(id -u) != 0 ]]; then
     XDG_STATE_HOME="$work/inventory-state" QTTY_DIR="$work/inventory-holder" TMUX_TMPDIR="$work" usr/bin/qtty agents list --json |
         python3 -c 'import json, sys; assert "result" in json.load(sys.stdin)'
+    printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}' |
+        XDG_STATE_HOME="$work/inventory-state" usr/bin/qtty mcp serve --stdio |
+        python3 -c 'import json, sys; assert json.load(sys.stdin)["result"]["serverInfo"]["name"] == "tty"'
 fi
 test -x usr/bin/wssh
 python3 -m py_compile usr/bin/wssh

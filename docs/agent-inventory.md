@@ -16,6 +16,12 @@ The Linux scanner keeps its latest observation set and an opaque account ID in `
 
 Agent traffic uses the relay multiplexer's configured routes, authenticated connections, carrier profiles, and fallback order. Durable state records observations and future delivery progress; it does not select routes or create a separate relay roster.
 
+## Local MCP inventory
+
+An account owner can grant local stdio clients read-only inventory access with `qtty mcp allow-inventory` and revoke it with `qtty mcp revoke-inventory`. A client may then configure a server named `tty` with the installed QTTY command and arguments `mcp serve --stdio`. The tool is `tty_agent_list`, with no arguments. Its scope is the current Unix account, and access is checked on every call. This bridge opens no network listener. The grant covers local inventory metadata and carries no execution, history, messaging, or remote capability authority.
+
+The stdio bridge negotiates the versioned initialization lifecycle supported by the pinned TTY MCP client. [MCP lifecycle specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)
+
 ## Protocol verification
 
 The canonical schema and fixtures live in `protocols/agent-control-v1`. Copy the directory into the TTY repository and advance both companion revision pins when the protocol changes. Both CI workflows compare the protocol files against a pinned companion commit. Run the following commands with both repositories checked out.

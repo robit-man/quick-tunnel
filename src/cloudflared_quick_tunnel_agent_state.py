@@ -20,11 +20,16 @@ def state_directory() -> Path:
     return base / "quick-tunnel" / "agents"
 
 
-def private_database(directory: Path) -> Path:
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+def private_directory(directory: Path, *, create: bool = False) -> None:
+    if create:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = directory.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise ValueError("Agent state directory must be private")
+
+
+def private_database(directory: Path) -> Path:
+    private_directory(directory, create=True)
     path = directory / "inventory.sqlite3"
     fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
     try:
