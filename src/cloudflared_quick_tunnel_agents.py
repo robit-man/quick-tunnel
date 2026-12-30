@@ -86,7 +86,7 @@ def receive_exact(connection: socket.socket, size: int) -> bytes:
     return bytes(data)
 
 
-def qtty_session_leaders(path: Path) -> dict[int, str]:
+def qtty_bindings(path: Path) -> dict[int, tuple[str, str | None]]:
     """Query an existing holder. Discovery never creates a holder or attaches."""
     from cloudflared_quick_tunnel_qtty_holder import NAME_RE, frame
 
@@ -102,13 +102,25 @@ def qtty_session_leaders(path: Path) -> dict[int, str]:
             connection.sendall(frame(b"q", b'{"op":"agent-list"}'))
             header = receive_exact(connection, 5)
             size = struct.unpack("!I", header[1:])[0]
-            if header[:1] != b"a" or size > MAX_REPLY:
+            if header[:1] != b"a" or size > MAX_HELPER_REPLY:
                 return {}
             rows = json.loads(receive_exact(connection, size)).get("sessions", [])
-        return {row["pid"]: row["name"] for row in rows
-                if type(row["pid"]) is int and row["pid"] > 0 and NAME_RE.fullmatch(row["name"])}
+        bindings = {}
+        for row in rows:
+            pid, name, ref = row["pid"], row["name"], row.get("ref")
+            if type(pid) is int and pid > 0 and NAME_RE.fullmatch(name):
+                bindings[pid] = (name, ref if isinstance(ref, str) and REQUEST_ID.fullmatch(ref) else None)
+        return bindings
     except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError):
         return {}
+
+
+def qtty_session_leaders(path: Path) -> dict[int, str]:
+    return {pid: name for pid, (name, _) in qtty_bindings(path).items()}
+
+
+def qtty_control_socket(uid: int) -> Path:
+    return Path(os.environ.get("QTTY_DIR") or f"/tmp/qtty-{uid}") / "control"
 
 
 def list_tmux_panes(path: Path, deadline: float) -> bytes:
@@ -223,11 +235,11 @@ def process_observation(path: str, pid: str, boot_id: str, uid: int,
             os.close(directory)
 
 
-def snapshot(proc: Path = Path("/proc")) -> dict:
+def snapshot(proc: Path = Path("/proc"), *, qtty: dict[int, str] | None = None) -> dict:
     uid = os.getuid()
     boot_id = (proc / "sys/kernel/random/boot_id").read_text().strip()
-    control = Path(os.environ.get("QTTY_DIR") or f"/tmp/qtty-{uid}") / "control"
-    qtty = qtty_session_leaders(control)
+    if qtty is None:
+        qtty = qtty_session_leaders(qtty_control_socket(uid))
     tmux = tmux_session_leaders(boot_id)
     runtimes = [{"runtimeId": runtime, "state": "unverified"} for command, runtime in COMMANDS.items()
                 if which(command)]
@@ -252,11 +264,30 @@ def snapshot(proc: Path = Path("/proc")) -> dict:
             "partial": partial, "observedAt": int(time.time())}
 
 
+def discovery_enabled() -> bool:
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return not (config / "pointblank-tty/agents-disabled").exists()
+
+
+def qtty_attachment(session_id: str) -> tuple[str, str]:
+    if not REQUEST_ID.fullmatch(session_id):
+        raise ValueError("Use a session ID from qtty agents list")
+    if not supported() or not own_account() or not discovery_enabled():
+        raise ValueError("Agent attachment is unavailable for this account")
+    bindings = qtty_bindings(qtty_control_socket(os.getuid()))
+    observed = snapshot(qtty={pid: name for pid, (name, _) in bindings.items()})
+    names = {name: ref for name, ref in bindings.values()}
+    for row in observed["sessions"]:
+        name = row.get("qtty")
+        if row["id"] == session_id and name is not None and names.get(name):
+            return name, names[name]
+    raise ValueError("No current QTTY attachment for this agent session")
+
+
 def local_inventory() -> tuple[dict | None, str | None]:
     if not supported() or not own_account():
         return None, "UNSUPPORTED"
-    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    if (config / "pointblank-tty/agents-disabled").exists():
+    if not discovery_enabled():
         return None, "DISABLED"
     from cloudflared_quick_tunnel_agent_state import reconcile
 

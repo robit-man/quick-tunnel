@@ -8,7 +8,7 @@ A TTY client can offer `agent_control_v1` in the normal version 1 SSH hello, for
 
 Set the account's opt-out marker at `${XDG_CONFIG_HOME:-$HOME/.config}/pointblank-tty/agents-disabled` to disable remote and local inventory. Cached gateway snapshots expire within 15 seconds. Remove the marker to enable inventory again.
 
-The preview covers passive live-process metadata on Linux. It omits saved histories, workspace assignment, native agent control, and tool access. Inventory carries no executable arguments, environment values, or transcripts. Terminal and tmux sessions keep their existing attachment behavior.
+The preview covers passive live-process metadata on Linux. Inventory carries no executable arguments, environment values, or transcripts. From a QTTY inventory row, `qtty agents attach SESSION_ID` opens the same held terminal when it is detached. The holder checks the exact observed session and refuses to replace an existing writer. This operation does not start an agent or apply to tmux, GNU Screen, or an unrelated terminal.
 
 ## Account registry
 

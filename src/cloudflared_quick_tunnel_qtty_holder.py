@@ -13,6 +13,7 @@ import json
 import os
 import pty
 import re
+import secrets
 import signal
 import socket
 import stat
@@ -94,6 +95,7 @@ class Frames:
 class Held:
     def __init__(self, name: str, pid: int, fd: int) -> None:
         self.name = name
+        self.agent_ref = secrets.token_hex(16)
         self.pid = pid
         self.fd = fd
         self.created = time.time()
@@ -272,7 +274,7 @@ class Holder:
         request = json.loads(payload) if kind == b"q" else {}
         op, name = request.get("op"), request.get("name")
         if op == "agent-list":
-            reply(sessions=[{"name": held.name, "pid": held.pid}
+            reply(sessions=[{"name": held.name, "pid": held.pid, "ref": held.agent_ref}
                             for held in list(self.sessions.values())[:128]])
             return None
         if op == "list":
@@ -287,11 +289,18 @@ class Holder:
                 os.killpg(os.getpgid(held.pid), signal.SIGHUP)
             reply(ok=bool(held))
             return None
-        if op != "attach":
+        if op not in ("attach", "attach-agent"):
             reply(ok=False, error="Unknown request")
             return None
         cols, rows = int(request.get("cols", 80)), int(request.get("rows", 24))
         held = self.sessions.get(name)
+        if op == "attach-agent":
+            if held is None or request.get("ref") != held.agent_ref:
+                reply(ok=False, error="The agent's QTTY session has changed. Refresh the inventory.")
+                return None
+            if held.client is not None:
+                reply(ok=False, error="This QTTY session already has an attached terminal.")
+                return None
         if held is None:
             if not request.get("create"):
                 reply(ok=False, error=f"No session named {name}")

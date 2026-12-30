@@ -125,7 +125,7 @@ class AgentInventoryTests(unittest.TestCase):
             subprocess.run([*tmux, "kill-server"], timeout=3, capture_output=True, check=False)
 
     @unittest.skipIf(os.getuid() == 0, "QTTY agent inventory requires a non-root account")
-    def test_live_qtty_session_is_observed_without_attachment(self):
+    def test_live_qtty_session_discovery_and_exclusive_attachment(self):
         from cloudflared_quick_tunnel_qtty import ask
 
         qtty = ROOT / "src/cloudflared_quick_tunnel_qtty.py"
@@ -165,7 +165,24 @@ class AgentInventoryTests(unittest.TestCase):
                 fixture = [row for row in snapshot["sessions"] if row.get("qtty") == "inventory-fixture"]
                 if not snapshot["partial"]:
                     self.assertEqual([(item["runtimeId"], item["cwd"]) for item in fixture], [("codex", str(work))])
+                denied = subprocess.run(
+                    [sys.executable, str(qtty), "agents", "attach", row["id"]],
+                    env=env, capture_output=True, timeout=5,
+                )
+                self.assertEqual(denied.returncode, 1)
+                self.assertIn(b"already has an attached terminal", denied.stderr)
                 self.assertIsNone(terminal.poll())
+
+                terminal.communicate(input=b"\x1d", timeout=5)
+                self.assertEqual(terminal.returncode, 0)
+                refused = ask({"op": "attach-agent", "name": "inventory-fixture", "ref": "0" * 32}, start=False)
+                self.assertFalse(refused["ok"])
+                self.assertIn("has changed", refused["error"])
+                attached = subprocess.run(
+                    [sys.executable, str(qtty), "agents", "attach", row["id"]],
+                    env=env, input=b"\x1d", capture_output=True, check=True, timeout=5,
+                )
+                self.assertIn(b"\x1b]5379;qtty;inventory-fixture\x07", attached.stdout)
             finally:
                 try:
                     ask({"op": "kill", "name": "inventory-fixture"}, start=False)

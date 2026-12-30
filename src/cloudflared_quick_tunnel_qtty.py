@@ -110,16 +110,19 @@ def terminal_size() -> tuple[int, int]:
         return 80, 24
 
 
-def attach(name: str, create: bool = False, cwd: str | None = None) -> str:
+def attach(name: str, create: bool = False, cwd: str | None = None, *, agent_ref: str | None = None) -> str:
     """Bridge this terminal to a session. Returns why the attachment ended."""
     if os.environ.get("QTTY_SESSION"):
         print(f"qtty: already inside session {os.environ['QTTY_SESSION']}; detach with Ctrl-] first",
               file=sys.stderr)
         return "nested"
     cols, rows = terminal_size()
-    conn = connect()
-    request = {"op": "attach", "name": name, "create": create, "cols": cols, "rows": rows,
-               "env": dict(os.environ), "cwd": cwd or os.getcwd()}
+    conn = connect(start=agent_ref is None)
+    request = {"name": name, "cols": cols, "rows": rows}
+    if agent_ref is None:
+        request |= {"op": "attach", "create": create, "env": dict(os.environ), "cwd": cwd or os.getcwd()}
+    else:
+        request |= {"op": "attach-agent", "ref": agent_ref}
     conn.sendall(frame(b"q", json.dumps(request).encode()))
     parser = Frames()
     frames = receive(conn, parser)
@@ -414,6 +417,7 @@ def main() -> int:
     inventory = agents.add_subparsers(dest="agents_command", required=True)
     inventory.add_parser("list", help="show agent candidates as JSON").add_argument(
         "--json", action="store_true", help="emit JSON (the default)")
+    inventory.add_parser("attach", help="attach to an existing detached QTTY agent").add_argument("session_id")
     cwd = commands.add_parser("cwd", help="show the current directory for a session as JSON")
     cwd.add_argument("name")
     new = commands.add_parser("new", help="start a session and attach to it")
@@ -437,9 +441,16 @@ def main() -> int:
     if args.sessions or args.command == "ls":
         return print_sessions()
     if args.command == "agents":
-        from cloudflared_quick_tunnel_agents import print_inventory
+        from cloudflared_quick_tunnel_agents import print_inventory, qtty_attachment
 
-        return print_inventory()
+        if args.agents_command == "list":
+            return print_inventory()
+        try:
+            name, reference = qtty_attachment(args.session_id)
+            return int(attach(name, agent_ref=reference) not in ("detached", "exited"))
+        except (ValueError, OSError) as error:
+            print(f"qtty: {error}", file=sys.stderr)
+            return 1
     if args.command == "cwd":
         directory = next((item.get("cwd") for item in sessions() if item["name"] == args.name), None)
         if directory is None:
