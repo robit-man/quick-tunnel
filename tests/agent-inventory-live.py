@@ -9,6 +9,7 @@ import json
 import os
 import pwd
 import secrets
+import shlex
 import shutil
 import socket
 import subprocess
@@ -18,6 +19,7 @@ from contextlib import AsyncExitStack
 from pathlib import Path
 from unittest.mock import patch
 
+from websockets.exceptions import ConnectionClosed
 from websockets.legacy.client import connect
 
 from test_gateway import gateway, reference_initiator, NoiseClient
@@ -44,6 +46,8 @@ async def main():
             user = pwd.getpwuid(os.getuid()).pw_name
             project = work / "project with spaces"
             project.mkdir()
+            screen_dir = work / "screen"
+            screen_dir.mkdir(mode=0o700)
             agent = work / "claude"
             agent.write_text(
                 '#!/bin/sh\n'
@@ -60,6 +64,7 @@ async def main():
                 f"Subsystem sftp internal-sftp -d {work}\n"
                 f"AuthenticationMethods publickey\nAllowUsers {user}\nDisableForwarding yes\n"
                 f"SetEnv QTTY_DIR={work / 'holder'} XDG_CONFIG_HOME={work / 'config'} XDG_STATE_HOME={work / 'state'} "
+                f"TMUX_TMPDIR={work} SCREENDIR={screen_dir} "
                 f"PATH={work}:/usr/local/bin:/usr/bin:/bin\n"
             )
             sshd_path = shutil.which("sshd") or "/usr/sbin/sshd"
@@ -151,6 +156,7 @@ async def main():
             ready = json.loads(await asyncio.wait_for(terminal.recv(), 5))
             assert ready.get("agent_control_v1") is True
             assert ready.get("agent_workspace_v1") is True
+            assert ready.get("agent_capture_v1") is True
             master = work / f"cm-{ready['session']}"
             for _ in range(60):
                 if master.is_socket():
@@ -197,13 +203,16 @@ async def main():
 
             async def collect(pane, expected):
                 output = bytearray()
-                async with asyncio.timeout(6):
-                    while expected not in output:
-                        data = await pane.recv()
-                        if isinstance(data, str):
-                            assert json.loads(data)["type"] != "exit", output.decode(errors="replace")
-                        else:
-                            output.extend(data)
+                try:
+                    async with asyncio.timeout(6):
+                        while expected not in output:
+                            data = await pane.recv()
+                            if isinstance(data, str):
+                                assert json.loads(data)["type"] != "exit", output.decode(errors="replace")
+                            else:
+                                output.extend(data)
+                except (TimeoutError, ConnectionClosed) as error:
+                    raise AssertionError(f"Missing {expected!r} in terminal output {bytes(output)[-1500:]!r}") from error
                 return bytes(output)
 
             busy = await fork_agent({"id": candidates[0]["id"]})
@@ -217,6 +226,46 @@ async def main():
             await fresh.send(b"reply from the same terminal\r")
             await collect(fresh, b"Assistant: received reply from the same terminal")
 
+            capture_dirs = {}
+            tmux = shutil.which("tmux")
+            if tmux:
+                sockdir = work / f"tmux-{os.getuid()}"
+                sockdir.mkdir(mode=0o700)
+                client = [tmux, "-f", os.devnull, "-S", str(sockdir / "fixture")]
+                capture_dirs["tmux"] = work / "tmux terminal"
+                capture_dirs["tmux"].mkdir()
+                subprocess.run([*client, "new-session", "-d", "-s", "agent-capture", "/usr/bin/sleep 90"], check=True)
+                cleanup.callback(subprocess.run, [*client, "kill-server"], capture_output=True, timeout=3)
+                active = subprocess.check_output([*client, "display-message", "-p", "#{pane_id}"])
+                subprocess.run([*client, "split-window", "-d", "-c", str(capture_dirs["tmux"]),
+                                shlex.join([str(agent), "--model", "tmux fixture"])], check=True)
+            screen = shutil.which("screen")
+            if screen:
+                capture_dirs["screen"] = work / "screen terminal"
+                capture_dirs["screen"].mkdir()
+                screen_env = {**os.environ, "SCREENDIR": str(screen_dir)}
+                screen_env.pop("STY", None)
+                subprocess.run([screen, "-c", os.devnull, "-dmS", "agent-capture", str(agent), "--model", "screen fixture"],
+                               env=screen_env, cwd=capture_dirs["screen"], check=True)
+                cleanup.callback(subprocess.run, [screen, "-S", "agent-capture", "-X", "quit"],
+                                 env=screen_env, capture_output=True, timeout=3)
+            if capture_dirs:
+                capture_channel = await secure()
+                await capture_channel.send(json.dumps(request | {
+                    "requestId": secrets.token_hex(16), "method": "agent.capture.inventory",
+                }))
+                report = json.loads(await asyncio.wait_for(capture_channel.recv(), 5))
+                for provider, folder in capture_dirs.items():
+                    matches = [item for item in report["result"]["sessions"] if item.get("cwd") == str(folder)]
+                    assert len(matches) == 1, report
+                    assert matches[0].get("tmux") if provider == "tmux" else matches[0].get("terminalSource") == "screen"
+                    captured = await fork_agent({"id": matches[0]["id"]})
+                    await collect(captured, f"{provider} fixture".encode())
+                    await captured.send(f"reply to {provider}\r".encode())
+                    await collect(captured, f"received reply to {provider}".encode())
+                if tmux:
+                    assert subprocess.check_output([*client, "display-message", "-p", "#{pane_id}"]) == active
+
             if os.environ.get("TTY_PLAYWRIGHT"):
                 workspace = bool(os.environ.get("TTY_LOCAL_PAGE") or os.environ.get("TTY_AGENT_WORKSPACE_SMOKE"))
                 if workspace:
@@ -225,7 +274,8 @@ async def main():
                 script = Path(__file__).with_name("browser-agent-inventory-live.mjs")
                 browser = await asyncio.create_subprocess_exec("node", str(script), stdin=asyncio.subprocess.PIPE)
                 payload = json.dumps({"url": ws, "token": token, "user": user, "cwd": str(work.resolve()),
-                                      "project": str(project), "workspace": workspace}).encode()
+                                      "project": str(project), "workspace": workspace,
+                                      "capture": {provider: str(path) for provider, path in capture_dirs.items()}}).encode()
                 try:
                     await asyncio.wait_for(browser.communicate(payload), 55)
                     assert browser.returncode == 0, "Browser inventory fixture failed"

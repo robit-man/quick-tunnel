@@ -478,8 +478,8 @@ def main() -> int:
         return print_sessions()
     if args.command == "agents":
         from cloudflared_quick_tunnel_agents import (
-            agent_workspace_request, discovery_enabled, freehand_session_metadata, own_account,
-            print_inventory, qtty_attachment, runtime_options,
+            agent_attachment, agent_workspace_request, discovery_enabled, freehand_session_metadata,
+            own_account, print_inventory, runtime_options,
         )
 
         if args.agents_command == "list":
@@ -514,7 +514,16 @@ def main() -> int:
                 identifier, = target
             else:
                 identifier = args.session_id
-            name, reference = qtty_attachment(identifier)
+            source, target = agent_attachment(identifier)
+            if source == "tmux":
+                from cloudflared_quick_tunnel_agent_terminal import open_tmux
+
+                return open_tmux(*target)
+            if source == "screen":
+                from cloudflared_quick_tunnel_agent_terminal import open_screen
+
+                return open_screen(*target, browser=args.agents_command == "workspace")
+            name, reference = target
             return int(attach(name, agent_ref=reference) not in ("detached", "exited"))
         except (ValueError, OSError) as error:
             print(f"qtty: {error}", file=sys.stderr)

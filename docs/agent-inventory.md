@@ -8,7 +8,7 @@ A TTY client can offer `agent_control_v1` in the normal version 1 SSH hello, for
 
 Set the account's opt-out marker at `${XDG_CONFIG_HOME:-$HOME/.config}/pointblank-tty/agents-disabled` to disable remote and local inventory. Cached gateway snapshots expire within 15 seconds. Remove the marker to enable inventory again.
 
-The preview covers passive live-process metadata on Linux. Inventory carries no executable arguments, environment values, or transcripts. From a QTTY inventory row, `qtty agents attach SESSION_ID` opens the same held terminal when it is detached. The holder checks the exact observed session and refuses to replace an existing writer. This operation does not start an agent or apply to tmux, GNU Screen, or an unrelated terminal.
+Inventory carries no executable arguments, environment values, or transcripts. `qtty agents attach SESSION_ID` opens an available Linux terminal for an observed agent. A detached QTTY terminal retains its existing process. The holder checks the exact observed session and keeps an existing writer attached.
 
 ## Agent workspaces
 
@@ -16,7 +16,9 @@ A TTY client can negotiate `agent_workspace_v1` alongside `agent_control_v1`. Th
 
 An authenticated terminal can request `agent.launch.options` for a supported runtime. The gateway runs that framework's installed `--help` through the account's own SSH control connection. Discovery has a bounded time and output budget. The launcher sends the selected folder and argument array to a fixed QTTY command. QTTY starts the installed executable directly inside the selected folder, using the account's credentials and normal framework defaults. The new terminal stays with the QTTY holder after a browser disconnect.
 
-Opening a detached agent from TTY uses the same holder identity check as the local attach command. An attached pane can be docked inside TTY. A live process without a QTTY association remains visible in inventory.
+The gateway offers `agent_capture_v1` with `agent_workspace_v1` on hosts with native capture support. Clients can ask for `agent.capture.inventory` and open exact tmux panes and GNU Screen windows as well as QTTY sessions. tmux capture reads the pane's rendered state and forwards input to that pane without switching or resizing existing clients. GNU Screen opens a second display on the agent's own window. The gateway resolves these sources under the authenticated Unix account and keeps the socket and process identifiers on the host.
+
+Terminal emulators without a native capture bridge can be shared through the host's existing Desktop provider. Select the terminal window before TTY starts forwarding its display and input.
 
 ## Account registry
 

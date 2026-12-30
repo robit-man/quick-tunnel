@@ -83,6 +83,23 @@ try {
       await log.getByText('received sent in the chat view', {exact:false}).waitFor();
       await viewToggle.click();
       await log.waitFor({state:'hidden'});
+
+      await page.setViewportSize({width:1200, height:850});
+      for (const [provider, directory] of Object.entries(fixture.capture || {})) {
+        const item = agents.getByTitle('Claude Code · ' + directory, {exact:true});
+        const destination = page.locator('#panes .terminal-panel[data-active="true"]');
+        const source = await item.boundingBox();
+        const target = await destination.boundingBox();
+        await page.mouse.move(source.x + source.width / 2, source.y + source.height / 2);
+        await page.mouse.down();
+        await page.mouse.move(target.x + target.width * .85, target.y + target.height / 2, {steps:10});
+        await page.locator('.dock-target[data-highlight="true"]').waitFor();
+        await page.mouse.up();
+        const chat = destination.getByRole('button', {name:'Agent chat view'});
+        await chat.click();
+        await destination.getByLabel('Live agent conversation').getByText(`reply to ${provider}`, {exact:false}).first().waitFor();
+        await chat.click();
+      }
     }
   } else {
     await page.getByRole('button', {name:'Agents', exact:true}).click();

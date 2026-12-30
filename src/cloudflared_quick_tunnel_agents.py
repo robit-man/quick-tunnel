@@ -50,6 +50,7 @@ REQUEST_ID = re.compile(r"[a-f0-9]{32}")
 RESUME_SECRET = re.compile(r"[A-Za-z0-9_-]{43}")
 METHOD = "agent.inventory.get"
 WORKSPACE_INVENTORY = "agent.workspace.inventory"
+CAPTURE_INVENTORY = "agent.capture.inventory"
 OPTIONS_METHOD = "agent.launch.options"
 MAX_OPTIONS_REPLY = 65536
 ERRORS = {
@@ -223,21 +224,29 @@ def list_tmux_panes(path: Path, deadline: float) -> bytes:
     return b""
 
 
-def tmux_session_leaders(boot_id: str) -> dict[int, dict]:
+def tmux_servers(boot_id: str):
     from cloudflared_quick_tunnel_qtty_holder import tmux_sockets
 
     if not os.access(TMUX, os.X_OK):
-        return {}
+        return
+    for path in tmux_sockets(MAX_TMUX_SOCKETS):
+        try:
+            info = path.lstat()
+            server = hashlib.sha256(os.fsencode(f"{boot_id}:{info.st_dev}:{info.st_ino}:{path}")).hexdigest()[:32]
+            yield server, path
+        except OSError:
+            continue
+
+
+def tmux_session_leaders(boot_id: str) -> dict[int, dict]:
     deadline = time.monotonic() + 0.25
     panes = {}
     ambiguous = set()
-    for path in tmux_sockets(MAX_TMUX_SOCKETS):
+    for server, path in tmux_servers(boot_id):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
         try:
-            info = path.lstat()
-            server = hashlib.sha256(os.fsencode(f"{boot_id}:{info.st_dev}:{info.st_ino}:{path}")).hexdigest()[:32]
             rows = list_tmux_panes(path, min(deadline, time.monotonic() + 0.10))
         except OSError:
             continue
@@ -261,7 +270,8 @@ def read_proc(directory: int, name: str) -> bytes:
 
 
 def process_observation(path: str, pid: str, boot_id: str, uid: int,
-                        qtty: dict[int, str], tmux: dict[int, dict] | None = None) -> dict | None:
+                        qtty: dict[int, str], tmux: dict[int, dict] | None = None,
+                        *, discover_screen: bool = True) -> dict | None:
     directory = None
     try:
         # Keep reads tied to one process incarnation, even when the kernel reuses a PID.
@@ -295,6 +305,11 @@ def process_observation(path: str, pid: str, boot_id: str, uid: int,
             result["qtty"] = qtty[leader]
         if tmux and leader in tmux:
             result["tmux"] = tmux[leader]
+        if leader not in qtty and discover_screen and fields[4] != b"0" and not result.get("tmux"):
+            from cloudflared_quick_tunnel_agent_terminal import screen_terminal
+
+            if screen_terminal(leader):
+                result["terminalSource"] = "screen"
         try:
             cwd = os.readlink("cwd", dir_fd=directory)
             if (cwd.startswith("/") and len(cwd.encode("utf-8")) <= 256
@@ -310,7 +325,7 @@ def process_observation(path: str, pid: str, boot_id: str, uid: int,
             os.close(directory)
 
 
-def snapshot(proc: Path = Path("/proc"), *, qtty: dict[int, str] | None = None) -> dict:
+def snapshot(proc: Path = Path("/proc"), *, qtty: dict[int, str] | None = None, locate: str | None = None) -> dict:
     uid = os.getuid()
     boot_id = (proc / "sys/kernel/random/boot_id").read_text().strip()
     if qtty is None:
@@ -331,6 +346,11 @@ def snapshot(proc: Path = Path("/proc"), *, qtty: dict[int, str] | None = None) 
             observation = process_observation(entry.path, entry.name, boot_id, uid, qtty, tmux)
             if observation is None:
                 continue
+            if locate is not None:
+                if observation["id"] == locate:
+                    sessions.append(observation | {"pid": entry.name})
+                    break
+                continue
             if len(sessions) >= MAX_SESSIONS:
                 partial = True
                 break
@@ -344,19 +364,40 @@ def discovery_enabled() -> bool:
     return not (config / "pointblank-tty/agents-disabled").exists()
 
 
-def qtty_attachment(session_id: str) -> tuple[str, str]:
-    if not REQUEST_ID.fullmatch(session_id):
-        raise ValueError("Use a session ID from qtty agents list")
-    if not supported() or not own_account() or not discovery_enabled():
+def agent_attachment(session_id: str):
+    """Resolve a live ID to an owned terminal. Terminal handles stay on the host."""
+    if not REQUEST_ID.fullmatch(session_id) or not supported() or not own_account() or not discovery_enabled():
         raise ValueError("Agent attachment is unavailable for this account")
     bindings = qtty_bindings(qtty_control_socket(os.getuid()))
-    observed = snapshot(qtty={pid: name for pid, (name, _) in bindings.items()})
-    names = {name: ref for name, ref in bindings.values()}
-    for row in observed["sessions"]:
-        name = row.get("qtty")
-        if row["id"] == session_id and name is not None and names.get(name):
-            return name, names[name]
-    raise ValueError("No current QTTY attachment for this agent session")
+    observed = snapshot(qtty={pid: name for pid, (name, _) in bindings.items()}, locate=session_id)
+    if not observed["sessions"]:
+        raise ValueError("The agent process is no longer available")
+    row = observed["sessions"][0]
+    if row.get("qtty"):
+        for name, reference in bindings.values():
+            if name == row["qtty"] and reference:
+                return "qtty", (name, reference)
+    pid = row["pid"]
+    path = Path("/proc") / pid
+    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+    def live():
+        current = process_observation(str(path), pid, boot_id, os.getuid(), {}, discover_screen=False)
+        return current is not None and current["id"] == session_id
+
+    mux = row.get("tmux")
+    if mux:
+        for server, socket_path in tmux_servers(boot_id):
+            if server == mux["serverRef"] and live():
+                return "tmux", (TMUX, socket_path, mux["paneId"], live)
+    if row.get("terminalSource") == "screen":
+        from cloudflared_quick_tunnel_agent_terminal import screen_terminal
+
+        fields = (path / "stat").read_text().rsplit(") ", 1)[1].split()
+        screen = screen_terminal(int(fields[3]))
+        if screen and live():
+            return "screen", (screen,)
+    raise ValueError("The agent terminal is unavailable. Open its desktop window in TTY.")
 
 
 def local_inventory() -> tuple[dict | None, str | None]:
