@@ -4,6 +4,7 @@
 TTY_REAL_CODEX_FIXTURE=1 adds an isolated Codex CLI session for the browser model picker.
 TTY_REAL_CODEX_PROMPT_FIXTURE=1 exercises Chat Enter against isolated Codex sessions
 in QTTY and tmux, using a local fake model provider to verify actual turn delivery.
+TTY_REAL_PI_PROMPT_FIXTURE=1 runs the same prompt checks against isolated Pi sessions.
 """
 
 from __future__ import annotations
@@ -37,10 +38,11 @@ async def main():
         raise SystemExit("Run the loopback fixture as an ordinary account.")
     if not Path("/run/sshd").is_dir():
         raise SystemExit("The test requires an OpenSSH server with /run/sshd available.")
-    prompt_fixture = os.environ.get("TTY_REAL_CODEX_PROMPT_FIXTURE") == "1"
+    pi_fixture = os.environ.get("TTY_REAL_PI_PROMPT_FIXTURE") == "1"
+    prompt_fixture = pi_fixture or os.environ.get("TTY_REAL_CODEX_PROMPT_FIXTURE") == "1"
     workspace = bool(os.environ.get("TTY_LOCAL_PAGE") or os.environ.get("TTY_AGENT_WORKSPACE_SMOKE"))
     if prompt_fixture and (not workspace or not os.environ.get("TTY_PLAYWRIGHT")):
-        raise SystemExit("The real Codex prompt fixture requires TTY_PLAYWRIGHT and TTY_LOCAL_PAGE or TTY_AGENT_WORKSPACE_SMOKE.")
+        raise SystemExit("The real prompt fixture requires TTY_PLAYWRIGHT and TTY_LOCAL_PAGE or TTY_AGENT_WORKSPACE_SMOKE.")
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)
         async with AsyncExitStack() as cleanup:
@@ -141,11 +143,39 @@ async def main():
             model_project = None
             prompt_projects = None
             if prompt_fixture or os.environ.get("TTY_REAL_CODEX_FIXTURE") == "1":
-                codex = shutil.which("codex")
-                if codex is None:
-                    raise RuntimeError("The real Codex fixtures require the Codex CLI.")
+                runtime = "pi" if pi_fixture else "codex"
+                executable = shutil.which(runtime)
+                if executable is None:
+                    raise RuntimeError(f"The real {runtime} fixture requires its CLI.")
                 prompt_log = work / "submitted-prompts.jsonl"
                 provider = prompt_provider(prompt_log, cleanup) if prompt_fixture else None
+                ready_text = b"gpt-5.2" if pi_fixture else b"Ask Codex to do anything"
+
+                def prepare_pi(name):
+                    folder = work / name
+                    folder.mkdir()
+                    state = work / (name + "-pi")
+                    state.mkdir(mode=0o700)
+                    node = shutil.which("node")
+                    if node is None:
+                        raise RuntimeError("The real Pi fixture requires Node.js.")
+                    (state / "models.json").write_text(json.dumps({"providers": {"tty-fixture": {
+                        "baseUrl": provider, "api": "openai-responses", "apiKey": "fixture-key",
+                        "models": [{"id": "gpt-5.2"}],
+                    }}}))
+                    pi_env = {
+                        "PATH": str(Path(node).parent) + os.pathsep + os.defpath, "HOME": str(work),
+                        "PI_CODING_AGENT_DIR": str(state), "TERM": "xterm-256color", "LANG": "C.UTF-8",
+                    }
+                    shell = work / (name + "-shell")
+                    shell.write_text("#!/bin/sh\nexec " + shlex.join([
+                        "env", "-i", *(f"{key}={value}" for key, value in pi_env.items()), executable,
+                        "--offline", "--no-session", "--no-tools", "--no-extensions", "--no-skills",
+                        "--no-approve", "--no-context-files", "--no-prompt-templates", "--provider", "tty-fixture",
+                        "--model", "gpt-5.2",
+                    ]) + "\n")
+                    shell.chmod(0o700)
+                    return folder, shell
 
                 def codex_fixture(name):
                     folder = work / name
@@ -168,27 +198,28 @@ async def main():
                         "XDG_RUNTIME_DIR": str(codex_runtime), "TERM": "xterm-256color", "LANG": "C.UTF-8",
                         "OPENAI_BASE_URL": provider or "http://127.0.0.1:9/v1",
                     }
-                    login = subprocess.run([codex, "login", "--with-api-key"], input=b"fixture-key\n",
+                    login = subprocess.run([executable, "login", "--with-api-key"], input=b"fixture-key\n",
                                            env=codex_env, capture_output=True, timeout=10)
                     assert login.returncode == 0, login.stderr.decode(errors="replace")
                     codex_shell = work / (name + "-shell")
                     codex_shell.write_text("#!/bin/sh\nexec " + shlex.join([
                         "env", "-i", *(f"{key}={value}" for key, value in codex_env.items()),
-                        codex, "--sandbox", "read-only", "-a", "never", "--no-alt-screen",
+                        executable, "--sandbox", "read-only", "-a", "never", "--no-alt-screen",
                     ]) + "\n")
                     codex_shell.chmod(0o700)
                     return folder, codex_shell
 
-                model_project, codex_shell = codex_fixture("model-picker-project")
+                prepare_runtime = prepare_pi if pi_fixture else codex_fixture
+                model_project, runtime_shell = prepare_runtime("model-picker-project")
                 model_terminal = await asyncio.create_subprocess_exec(
                     scanner, "new", "model-fixture", cwd=model_project,
-                    env={**env, "SHELL": str(codex_shell)},
+                    env={**env, "SHELL": str(runtime_shell)},
                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 )
                 try:
                     async with asyncio.timeout(14):
-                        await model_terminal.stdout.readuntil(b"Ask Codex to do anything")
+                        await model_terminal.stdout.readuntil(ready_text)
                         model_terminal.stdin.write(b"\x1d")
                         await model_terminal.stdin.drain()
                         assert await model_terminal.wait() == 0
@@ -197,8 +228,8 @@ async def main():
                 if prompt_fixture:
                     tmux = shutil.which("tmux")
                     if not tmux:
-                        raise RuntimeError("The real Codex prompt fixture requires tmux.")
-                    tmux_project, tmux_shell = codex_fixture("tmux-prompt-project")
+                        raise RuntimeError("The real prompt fixture requires tmux.")
+                    tmux_project, tmux_shell = prepare_runtime("tmux-prompt-project")
                     sockdir = work / f"tmux-{os.getuid()}"
                     sockdir.mkdir(mode=0o700)
                     client = [tmux, "-f", os.devnull, "-S", str(sockdir / "prompt")]
@@ -206,9 +237,10 @@ async def main():
                                     "-c", str(tmux_project), str(tmux_shell)], check=True)
                     cleanup.callback(subprocess.run, [*client, "kill-server"], capture_output=True, timeout=3)
                     async with asyncio.timeout(14):
-                        while b"Ask Codex to do anything" not in subprocess.check_output([*client, "capture-pane", "-p"]):
+                        while ready_text not in subprocess.check_output([*client, "capture-pane", "-p"]):
                             await asyncio.sleep(.1)
-                    prompt_projects = {"qtty": str(model_project), "tmux": str(tmux_project), "log": str(prompt_log)}
+                    prompt_projects = {"qtty": str(model_project), "tmux": str(tmux_project), "log": str(prompt_log),
+                                       "runtime": "Pi" if pi_fixture else "Codex"}
 
             token = secrets.token_urlsafe(32)
             listen_port = asyncio.get_running_loop().create_future()
