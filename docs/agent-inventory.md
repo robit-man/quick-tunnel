@@ -35,3 +35,9 @@ diff -r quick-tunnel/protocols/agent-control-v1 tty/protocols/agent-control-v1
 Quick Tunnel's `python -m unittest discover -s tests -v` verifies the digests, account filtering, request validation, the gateway path, and isolated live Linux QTTY and tmux processes.
 
 Run `python tests/agent-inventory-live.py` as a non-root Linux account with OpenSSH Server available and `/run/sshd` present. The fixture generates temporary keys, starts an isolated loopback SSH listener, queries an actual QTTY process through Noise and SSH, and checks that terminal control remains responsive.
+
+## Saved FreeHand sessions
+
+`qtty agents saved freehand --json` reads bounded session metadata under the account's FreeHand home. It reports native IDs, working directories, and creation times without opening transcripts, credentials, or prompt files. Saved records describe the native history available to that account. The live process scan remains independent until it has an exact native session binding. [FreeHand session metadata](https://github.com/robit-man/FreeHand/blob/4b8ba180212a7be3c9c9f15c427d2f7edb509193/src/freehand/session.py#L621-L652)
+
+For an end-to-end browser check, set `TTY_PLAYWRIGHT` to the installed Playwright module path before running the same loopback fixture. Set `TTY_SITE_URL` to select the public TTY origin and `TTY_BROWSER_EXECUTABLE` when using a locally installed Chromium binary. The browser loads the deployed page and routes the fixture's encrypted WebSocket bytes to the disposable loopback SSH gateway. Production relays are not reconfigured by the fixture.

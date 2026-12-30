@@ -156,6 +156,16 @@ async def main():
             while not isinstance(frame := await asyncio.wait_for(terminal.recv(), 3), str):
                 pass
             assert json.loads(frame)["type"] == "pong"
+
+            if os.environ.get("TTY_PLAYWRIGHT"):
+                script = Path(__file__).with_name("browser-agent-inventory-live.mjs")
+                browser = await asyncio.create_subprocess_exec("node", str(script), stdin=asyncio.subprocess.PIPE)
+                payload = json.dumps({"url": ws, "token": token, "user": user}).encode()
+                try:
+                    await asyncio.wait_for(browser.communicate(payload), 55)
+                    assert browser.returncode == 0, "Browser inventory fixture failed"
+                finally:
+                    await stop_process(browser)
     print("PASS real OpenSSH/Noise agent inventory and terminal heartbeat")
 
 

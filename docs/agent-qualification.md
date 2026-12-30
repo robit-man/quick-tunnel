@@ -10,15 +10,16 @@ TTY production serves `d2ddfdd5a626543eb21bfcdb7b28f0e0caad42bb`. Browser fixtur
 |---|---|
 | Passive discovery | Linux tests observed disposable QTTY and tmux processes. Process incarnation changes yield distinct IDs. UID filtering, bounded scans, and a same-account opt-out are covered. |
 | Worktree state | Private SQLite state preserves opaque account IDs and worktree references across calls. Two sessions in one worktree retain separate process IDs. A linked Git worktree receives its own reference. |
+| Saved FreeHand metadata | The local CLI lists native IDs and working directories from bounded metadata records. It excludes linked and malformed records and leaves transcripts untouched. |
 | QTTY attachment | The native command reopens the identified detached QTTY session and declines an existing writer or a stale holder reference. |
 | Authenticated control | The gateway fixture requires both a resume proof and an authenticated SSH control channel. A real loopback OpenSSH/Noise test retrieves inventory and then checks the terminal heartbeat. |
 | Transport | TTY opens inventory on the existing encrypted host route multiplexer. Legacy browser, terminal, and carrier tests exercise the original control wire. |
-| Sidebar | Chromium, Firefox, and WebKit exercised supported and legacy cases. Both public origins expose the Agents navigation and show the compatibility state for older terminals. |
+| Sidebar | Chromium, Firefox, and WebKit exercised supported and legacy cases. Both public origins expose the Agents navigation and show the compatibility state for older terminals. Chromium also retrieved an actual QTTY process from a disposable SSH gateway over the browser’s encrypted terminal protocol on both origins. |
 | MCP | A standard stdio client exercised local default deny, read-only inventory, argument validation, and revocation. The production guest test exercised invitation PIN validation, explicit approval, screen read, View-only mode, and disconnect. |
 | Debian update | The installed v2.12.24 updater accepted the hashed AMD64 2.13.0 candidate from a disposable loopback feed, upgraded through apt, and kept the running QTTY agent discoverable. |
 | npm wrapper | All official v2.12.24 assets, aliases, and SHA-256 entries matched. The existing npm metadata matches all five canonical files. Wrapper tests reject wrong size and wrong bytes before invoking the native installer. |
 
-The Python suite ran 131 tests with two pre-existing relay tests skipped when their opted-in live endpoint was unset. The existing serial fixture reported an occupied bridge under concurrent build load and passed on a standalone rerun. TTY's Node suite passed 28 tests. [Quick Tunnel CI](https://github.com/robit-man/quick-tunnel/actions/runs/52726302330) · [TTY CI](https://github.com/robit-man/tty/actions/runs/52723111395)
+The Python suite ran 132 tests with two pre-existing relay tests skipped when their opted-in live endpoint was unset. The existing serial fixture reported an occupied bridge under concurrent build load and passed on a standalone rerun. TTY's Node suite passed 28 tests. [Quick Tunnel CI](https://github.com/robit-man/quick-tunnel/actions/runs/52726302330) · [TTY CI](https://github.com/robit-man/tty/actions/runs/52723111395)
 
 ## Release gates
 
