@@ -69,11 +69,29 @@ def open_screen(target: tuple[str, str, Path], *, browser: bool = False) -> int:
     return 1
 
 
+def tmux_frame(capture: bytes, terminal: os.terminal_size) -> bytes:
+    header, _, contents = capture.partition(b"\n")
+    x_value, y_value, cursor, *paste = header.split()
+    x, y = int(x_value), int(y_value)
+    output = bytearray(b"\x1b[?25l\x1b[?7l\x1b[0m\x1b[H\x1b[2J")
+    for row, line in enumerate(contents.split(b"\n")[:terminal.lines], 1):
+        output += f"\x1b[{row};1H".encode() + line
+    output += b"\x1b[0m\x1b[?7h"
+    if paste in ([b"0"], [b"1"]):
+        output += b"\x1b[?2004h" if paste == [b"1"] else b"\x1b[?2004l"
+    # A TUI can hide its cursor while still positioning it at the input field.
+    if 0 <= x < terminal.columns and 0 <= y < terminal.lines:
+        output += f"\x1b[{y + 1};{x + 1}H".encode()
+        if cursor == b"1":
+            output += b"\x1b[?25h"
+    return bytes(output)
+
+
 def open_tmux(executable: str, path: Path, pane: str, live) -> int:
     """Render the indexed pane and send bytes only to it, with no tmux focus changes."""
     socket_info = path.lstat()
     command = [executable, "-N", "-f", os.devnull, "-S", str(path)]
-    dimensions = "#{cursor_x} #{cursor_y} #{cursor_flag}"
+    dimensions = "#{cursor_x} #{cursor_y} #{cursor_flag} #{bracket_paste_flag}"
     previous = None
     old = termios.tcgetattr(0) if os.isatty(0) else None
     if old is not None:
@@ -91,15 +109,7 @@ def open_tmux(executable: str, path: Path, pane: str, live) -> int:
             terminal = os.get_terminal_size(1)
             frame = capture, terminal
             if frame != previous:
-                header, _, contents = capture.partition(b"\n")
-                x, y, cursor = (int(part) for part in header.split())
-                output = bytearray(b"\x1b[?25l\x1b[?7l\x1b[0m\x1b[H\x1b[2J")
-                for row, line in enumerate(contents.split(b"\n")[:terminal.lines], 1):
-                    output += f"\x1b[{row};1H".encode() + line
-                output += b"\x1b[0m\x1b[?7h"
-                if cursor and x < terminal.columns and y < terminal.lines:
-                    output += f"\x1b[{y + 1};{x + 1}H\x1b[?25h".encode()
-                sys.stdout.buffer.write(output)
+                sys.stdout.buffer.write(tmux_frame(capture, terminal))
                 sys.stdout.buffer.flush()
                 previous = frame
             if select.select([0], [], [], .15)[0]:

@@ -15,8 +15,26 @@ from unittest.mock import patch
 from test_core import ROOT, load_module
 
 agents = load_module("cloudflared_quick_tunnel_agents", ROOT / "src/cloudflared_quick_tunnel_agents.py")
+agent_terminal = load_module("cloudflared_quick_tunnel_agent_terminal", ROOT / "src/cloudflared_quick_tunnel_agent_terminal.py")
 PROTOCOL = ROOT / "protocols/agent-control-v1"
 FIXTURES = json.loads((PROTOCOL / "fixtures.json").read_text())
+
+
+class AgentTerminalTests(unittest.TestCase):
+    def test_tmux_preserves_hidden_input_cursor_on_older_versions(self):
+        size = os.terminal_size((80, 24))
+        frame = agent_terminal.tmux_frame(b"3 1 0 \nstatus\n   draft\nfooter", size)
+        self.assertIn(b"\x1b[?25l", frame)
+        self.assertTrue(frame.endswith(b"\x1b[2;4H"))
+        self.assertNotIn(b"\x1b[?25h", frame)
+        self.assertNotIn(b"\x1b[?2004", frame)
+
+    def test_tmux_reports_paste_only_when_its_version_reports_the_mode(self):
+        size = os.terminal_size((80, 24))
+        mode_on = agent_terminal.tmux_frame(b"2 1 1 1\nstatus\n  draft", size)
+        mode_off = agent_terminal.tmux_frame(b"2 1 1 0\nstatus\n  draft", size)
+        self.assertTrue(mode_on.endswith(b"\x1b[?2004h\x1b[2;3H\x1b[?25h"))
+        self.assertTrue(mode_off.endswith(b"\x1b[?2004l\x1b[2;3H\x1b[?25h"))
 
 
 class AgentProtocolTests(unittest.TestCase):
