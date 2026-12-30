@@ -98,7 +98,13 @@ try {
         await page.locator('.dock-target[data-highlight="true"]').waitFor();
         await page.mouse.up();
         const chat = destination.getByRole('button', {name:'Agent chat view'});
-        await chat.waitFor();
+        await chat.waitFor().catch(async error => {
+          const activePane = await destination.evaluate(panel => ({
+            id:panel.id, status:panel.querySelector('.agent-status-view')?.textContent,
+            count:document.querySelectorAll('#panes .terminal-panel').length
+          }));
+          throw new Error(`Could not open ${provider} in the browser: ${JSON.stringify(activePane)}`, {cause:error});
+        });
         assert.equal(await chat.getAttribute('aria-pressed'), 'false');
         assert.equal(await destination.getAttribute('data-desktop'), null);
         const terminalInput = destination.locator('.xterm-helper-textarea');
