@@ -19,6 +19,7 @@ import stat
 import struct
 import termios
 import time
+from itertools import islice
 from pathlib import Path
 
 
@@ -44,6 +45,26 @@ def runtime_dir() -> Path:
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise SystemExit(f"qtty: refusing to use {path}: it must be a private directory you own")
     return path
+
+
+def tmux_sockets(limit: int | None = None) -> list[Path]:
+    directory = Path(os.environ.get("TMUX_TMPDIR") or "/tmp") / f"tmux-{os.getuid()}"
+    try:
+        info = directory.lstat()
+        if info.st_uid != os.getuid() or not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o022:
+            return []
+        entries = sorted(islice(directory.iterdir(), limit))
+    except OSError:
+        return []
+    sockets = []
+    for path in entries:
+        try:
+            info = path.lstat()
+        except OSError:
+            continue
+        if info.st_uid == os.getuid() and stat.S_ISSOCK(info.st_mode):
+            sockets.append(path)
+    return sockets
 
 
 def frame(kind: bytes, payload: bytes = b"") -> bytes:

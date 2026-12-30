@@ -161,7 +161,8 @@ def serial_command(session: TerminalSession, *args: str) -> list[str]:
 
 
 def agent_inventory_supported() -> bool:
-    return agents.supported() and os.access(QTTY, os.X_OK)
+    holder_module = Path(__file__).with_name("cloudflared_quick_tunnel_qtty_holder.py")
+    return agents.supported() and holder_module.is_file() and os.access(QTTY, os.X_OK)
 
 
 async def read_agent_inventory(session: TerminalSession) -> tuple[dict | None, str | None]:

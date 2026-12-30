@@ -17,7 +17,6 @@ import select
 import shutil
 import signal
 import socket
-import stat
 import struct
 import subprocess
 import sys
@@ -26,7 +25,6 @@ import textwrap
 import time
 import tty
 from dataclasses import asdict, dataclass
-from itertools import islice
 from pathlib import Path
 
 # The installed command and its holder use the same /usr or /usr/local prefix.
@@ -36,7 +34,7 @@ for _directory in (_program.parent, _program.parent.parent / "libexec"):
         sys.path.insert(0, str(_directory))
         break
 from cloudflared_quick_tunnel_qtty_holder import (  # noqa: E402
-    DETACH_KEY, NAME_RE, OSC_SESSION, Frames, frame, runtime_dir, serve,
+    DETACH_KEY, NAME_RE, OSC_SESSION, Frames, frame, runtime_dir, serve, tmux_sockets,
 )
 
 
@@ -228,26 +226,6 @@ def multiplexer_listing(*command: str, english: bool = False) -> list[str]:
         return []
     # GNU Screen uses nonzero exit codes to describe existing sockets.
     return result.stdout.split("\n")
-
-
-def tmux_sockets(limit: int | None = None) -> list[Path]:
-    directory = Path(os.environ.get("TMUX_TMPDIR") or "/tmp") / f"tmux-{os.getuid()}"
-    try:
-        info = directory.lstat()
-        if info.st_uid != os.getuid() or not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o022:
-            return []
-        entries = sorted(islice(directory.iterdir(), limit))
-    except OSError:
-        return []
-    sockets = []
-    for path in entries:
-        try:
-            info = path.lstat()
-        except OSError:
-            continue
-        if info.st_uid == os.getuid() and stat.S_ISSOCK(info.st_mode):
-            sockets.append(path)
-    return sockets
 
 
 def host_sessions() -> list[PickerItem]:

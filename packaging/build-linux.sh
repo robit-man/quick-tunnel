@@ -64,6 +64,10 @@ grep -- '--auto-package' usr/lib/systemd/system/cloudflared-quick-tunnel-auto-up
 test -x usr/libexec/quick-tunnel-vault-key
 test -f usr/libexec/cloudflared_quick_tunnel_agents.py
 test -x usr/bin/qtty
+if [[ $(id -u) != 0 ]]; then
+    QTTY_DIR="$work/inventory-holder" TMUX_TMPDIR="$work" usr/bin/qtty agents list --json |
+        python3 -c 'import json, sys; assert "result" in json.load(sys.stdin)'
+fi
 test -x usr/bin/wssh
 python3 -m py_compile usr/bin/wssh
 usr/bin/tty-desktop --help | grep -- enable-rdp

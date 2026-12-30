@@ -135,7 +135,7 @@ def list_tmux_panes(path: Path, deadline: float) -> bytes:
 
 
 def tmux_session_leaders(boot_id: str) -> dict[int, dict]:
-    from cloudflared_quick_tunnel_qtty import tmux_sockets
+    from cloudflared_quick_tunnel_qtty_holder import tmux_sockets
 
     if not os.access(TMUX, os.X_OK):
         return {}
