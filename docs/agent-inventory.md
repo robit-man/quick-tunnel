@@ -12,7 +12,7 @@ The preview covers passive live-process metadata on Linux. It omits saved histor
 
 ## Protocol verification
 
-The canonical schema and fixtures live in `protocols/agent-control-v1`. Copy the directory into the TTY repository and run the following commands with both repositories checked out.
+The canonical schema and fixtures live in `protocols/agent-control-v1`. Copy the directory into the TTY repository and advance both companion revision pins when the protocol changes. Both CI workflows compare the protocol files against a pinned companion commit. Run the following commands with both repositories checked out.
 
 ```sh
 diff -r quick-tunnel/protocols/agent-control-v1 tty/protocols/agent-control-v1

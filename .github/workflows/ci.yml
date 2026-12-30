@@ -15,6 +15,18 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: Check out companion TTY protocol
+        uses: actions/checkout@v5
+        with:
+          repository: robit-man/tty
+          ref: f1f2c2270314be435f269d37c6d81def880cc092
+          path: .companion/tty
+          sparse-checkout: protocols/agent-control-v1
+          persist-credentials: false
+
+      - name: Verify shared agent protocol
+        run: diff -r protocols/agent-control-v1 .companion/tty/protocols/agent-control-v1
+
       - name: Install validation dependencies
         run: |
           sudo apt-get update
