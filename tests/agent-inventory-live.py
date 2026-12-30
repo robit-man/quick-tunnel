@@ -4,6 +4,8 @@
 TTY_REAL_CODEX_FIXTURE=1 adds an isolated Codex CLI session for the browser model picker.
 TTY_REAL_CODEX_PROMPT_FIXTURE=1 exercises Chat Enter against isolated Codex sessions
 in QTTY and tmux, using a local fake model provider to verify actual turn delivery.
+TTY_AGENT_RELOAD_FIXTURE=1 checks repeated drops and same-tab Chat restoration.
+Set TTY_AGENT_RELOAD_PROVIDER=tmux to exercise a session outside QTTY.
 TTY_REAL_PI_PROMPT_FIXTURE=1 runs the same prompt checks against isolated Pi sessions.
 """
 
@@ -39,7 +41,11 @@ async def main():
     if not Path("/run/sshd").is_dir():
         raise SystemExit("The test requires an OpenSSH server with /run/sshd available.")
     pi_fixture = os.environ.get("TTY_REAL_PI_PROMPT_FIXTURE") == "1"
-    prompt_fixture = pi_fixture or os.environ.get("TTY_REAL_CODEX_PROMPT_FIXTURE") == "1"
+    reload_fixture = os.environ.get("TTY_AGENT_RELOAD_FIXTURE") == "1"
+    reload_provider = os.environ.get("TTY_AGENT_RELOAD_PROVIDER", "qtty")
+    if reload_fixture and reload_provider not in {"qtty", "tmux"}:
+        raise SystemExit("TTY_AGENT_RELOAD_PROVIDER must be qtty or tmux.")
+    prompt_fixture = reload_fixture or pi_fixture or os.environ.get("TTY_REAL_CODEX_PROMPT_FIXTURE") == "1"
     workspace = bool(os.environ.get("TTY_LOCAL_PAGE") or os.environ.get("TTY_AGENT_WORKSPACE_SMOKE"))
     if prompt_fixture and (not workspace or not os.environ.get("TTY_PLAYWRIGHT")):
         raise SystemExit("The real prompt fixture requires TTY_PLAYWRIGHT and TTY_LOCAL_PAGE or TTY_AGENT_WORKSPACE_SMOKE.")
@@ -245,7 +251,21 @@ async def main():
             token = secrets.token_urlsafe(32)
             listen_port = asyncio.get_running_loop().create_future()
             start_ssh = gateway.start_ssh
+            launches = work / "terminal-launches.jsonl"
+            if reload_fixture:
+                launches.touch()
+
             def use_fixture_ssh(args, cols, rows, **kwargs):
+                if reload_fixture:
+                    command = shlex.split(args[-1])
+                    if command[:3] == [str(scanner), "agents", "workspace"]:
+                        kind = "agent"
+                    elif str(scanner) in args and args[args.index(str(scanner)) + 1:][:1] == ["login"]:
+                        kind = "login"
+                    else:
+                        kind = "other"
+                    with launches.open("a", encoding="utf-8") as output:
+                        output.write(json.dumps(kind) + "\n")
                 return start_ssh([args[0], "-p", str(port), *args[1:]], cols, rows, **kwargs)
 
             for name, value in (("stage_identity", key), ("stage_host_keys", known_hosts), ("askpass_path", None)):
@@ -434,6 +454,8 @@ async def main():
                                       "project": str(project), "workspace": workspace,
                                       "modelProject": str(model_project) if model_project else None,
                                       "promptProjects": prompt_projects,
+                                      "reload": {"provider": reload_provider, "launchLog": str(launches)}
+                                      if reload_fixture else None,
                                       "capture": {provider: str(path) for provider, path in capture_dirs.items()}}).encode()
                 try:
                     await asyncio.wait_for(browser.communicate(payload), 55)

@@ -13,6 +13,31 @@ const site = process.env.TTY_SITE_URL || 'https://tty.pointblankllc.com/';
 const host = 'inventory-fixture.trycloudflare.com';
 const gateways = new Set();
 
+async function submitAgentPrompt(pane, projects, text) {
+  const conversation = pane.getByLabel('Live agent conversation');
+  await conversation.waitFor();
+  const prompt = pane.getByLabel('Agent message');
+  const label = text.split(' ')[0];
+  const acceptedTurns = async () => (await readFile(projects.log, 'utf8')).trim().split('\n').filter(Boolean)
+    .map(JSON.parse).filter(turn => turn.label === label);
+  await prompt.fill(text);
+  await prompt.press('Enter');
+  let calls = [];
+  for (let attempt = 0; attempt < 100; attempt++) {
+    calls = await acceptedTurns();
+    if (calls.length) break;
+    await wait(80);
+  }
+  assert.deepEqual(calls, [{label, text}], 'One Enter must submit the exact prompt');
+  const answer = 'Fixture assistant response for ' + label;
+  const response = projects.runtime === 'Codex' ? '[data-role="assistant"]' : ':not([data-role="user"])';
+  await conversation.locator('.agent-chat-message' + response).filter({hasText:answer}).first().waitFor();
+  assert.equal(await conversation.locator('.agent-chat-message[data-role="user"]').filter({hasText:answer}).count(), 0);
+  await wait(500);
+  assert.deepEqual(await acceptedTurns(), [{label, text}], 'Each prompt must be delivered once');
+  return answer;
+}
+
 async function testAgentPrompts(page, agents, projects) {
   const scenarios = [
     ['qtty', projects.qtty, 'tty-turn-single through the browser'],
@@ -28,30 +53,64 @@ async function testAgentPrompts(page, agents, projects) {
       pane = page.locator('#panes .terminal-panel[data-active="true"]');
       currentProject = folder;
     }
-    const conversation = pane.getByLabel('Live agent conversation');
-    await conversation.waitFor();
-    const prompt = pane.getByLabel('Agent message');
-    const label = text.split(' ')[0];
-    const acceptedTurns = async () => (await readFile(projects.log, 'utf8')).trim().split('\n').filter(Boolean)
-      .map(JSON.parse).filter(turn => turn.label === label);
-    await prompt.fill(text);
-    await prompt.press('Enter');
-    let calls = [];
-    for (let attempt = 0; attempt < 100; attempt++) {
-      calls = await acceptedTurns();
-      if (calls.length) break;
-      await wait(80);
-    }
-    assert.deepEqual(calls, [{label, text}], provider + ' must submit the exact prompt on one Enter');
-    const answer = 'Fixture assistant response for ' + label;
-    const response = projects.runtime === 'Codex' ? '[data-role="assistant"]' : ':not([data-role="user"])';
-    await conversation.locator('.agent-chat-message' + response).filter({hasText:answer}).first().waitFor();
-    assert.equal(await conversation.locator('.agent-chat-message[data-role="user"]').filter({hasText:answer}).count(), 0);
-    await wait(500);
-    assert.deepEqual(await acceptedTurns(), [{label, text}], provider + ' must deliver each prompt once');
+    await submitAgentPrompt(pane, projects, text);
     console.log('PASS ' + provider + ': one browser Enter delivered one exact ' + projects.runtime +
-      ' prompt and rendered the assistant reply (' + label + ')');
+      ' prompt and rendered the assistant reply (' + text.split(' ')[0] + ')');
   }
+}
+
+async function testAgentReload(page, agents, projects, {provider, launchLog}, holdNextGateway) {
+  await page.setViewportSize({width:1400, height:850});
+  const row = agents.getByTitle(projects.runtime + ' · ' + projects[provider], {exact:true});
+  const tabs = page.locator('#tabs .tab-row');
+  const active = page.locator('#panes .terminal-panel[data-active="true"]');
+  async function dropAgent() {
+    const source = await row.boundingBox();
+    const target = await page.locator('#panes .terminal-panel').first().boundingBox();
+    assert(source && target, 'The live agent and workspace must both be visible');
+    await page.mouse.move(source.x + source.width / 2, source.y + source.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(target.x + target.width * .8, target.y + target.height * .55, {steps:10});
+    await page.locator('.dock-target[data-highlight="true"]').waitFor();
+    await page.mouse.up();
+  }
+  const launches = async () => (await readFile(launchLog, 'utf8')).trim().split('\n').filter(Boolean).map(JSON.parse);
+  await row.waitFor();
+  const initialTabs = await tabs.count();
+  const before = await launches();
+  const gate = holdNextGateway();
+  try {
+    await dropAgent();
+    await Promise.race([gate.opened, wait(5000).then(() => { throw new Error('No agent gateway opened'); })]);
+    await dropAgent();
+    assert.equal(await tabs.count(), initialTabs + 1, 'Two drops during attach must produce one agent pane');
+  } finally {
+    gate.release();
+  }
+  const answer = await submitAgentPrompt(active, projects, 'tty-turn-before continuing through reload');
+  assert.deepEqual(await launches(), [...before, 'agent'], 'The gateway must start exactly one agent attachment');
+  const lastRow = (await row.getAttribute('data-agent-row')).split(':').at(-1);
+  await page.reload();
+  const chat = active.getByLabel('Live agent conversation').filter({hasText:answer});
+  await chat.waitFor();
+  assert.equal(await page.getByLabel('Live agent conversation').count(), 1);
+  await page.locator('#connect-dialog').waitFor({state:'hidden'});
+  assert(await active.getByLabel('Agent message').isEnabled(), 'The restored Chat must accept a prompt without manual sign-in');
+  assert.equal(await active.getAttribute('data-desktop'), null);
+  assert.deepEqual(await launches(), [...before, 'agent'], 'Reload must resume the existing PTY instead of starting QTTY login or an agent fork');
+
+  const toggle = page.locator('#toggle-sessions');
+  if (await toggle.getAttribute('aria-expanded') === 'false') await toggle.click();
+  await row.waitFor();
+  assert.equal((await row.getAttribute('data-agent-row')).split(':').at(-1), lastRow);
+  const restoredTabs = await tabs.count();
+  await dropAgent();
+  await dropAgent();
+  assert.equal(await tabs.count(), restoredTabs, 'Dragging the restored agent must move the existing pane');
+  await active.getByLabel('Live agent conversation').filter({hasText:answer}).waitFor();
+  await submitAgentPrompt(active, projects, 'tty-turn-after continuing the same live session');
+  assert.deepEqual(await launches(), [...before, 'agent'], 'Restored drops must reuse the same SSH agent attachment');
+  console.log('PASS ' + provider + ': repeated drops and same-tab reload preserved the exact live agent Chat and SSH attachment');
 }
 
 try {
@@ -62,7 +121,25 @@ try {
   }
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
+  let pendingGate;
+  function holdNextGateway() {
+    const {promise:opened, resolve} = Promise.withResolvers();
+    const messages = [];
+    const gate = pendingGate = {
+      opened,
+      resolve,
+      deliver(send) { messages.push(send); },
+      release() {
+        if (pendingGate === gate) pendingGate = null;
+        gate.deliver = send => send();
+        for (const send of messages.splice(0)) send();
+      }
+    };
+    return gate;
+  }
   await page.routeWebSocket('wss://' + host + '/ws/v2', route => {
+    const gate = pendingGate;
+    if (gate) pendingGate = null;
     const gateway = new WebSocket(fixture.url);
     gateway.binaryType = 'arraybuffer';
     gateways.add(gateway);
@@ -75,7 +152,9 @@ try {
       for (const message of awaiting.splice(0)) gateway.send(message);
     });
     gateway.addEventListener('message', ({data}) => {
-      route.send(typeof data === 'string' ? data : Buffer.from(data));
+      const send = () => route.send(typeof data === 'string' ? data : Buffer.from(data));
+      if (gate) { gate.deliver(send); gate.resolve(); }
+      else send();
     });
     gateway.addEventListener('error', () => void route.close().catch(() => {}));
     gateway.addEventListener('close', () => {
@@ -97,7 +176,9 @@ try {
     const row = agents.getByTitle('Codex · ' + fixture.cwd, {exact:true});
     await row.waitFor();
     assert.equal(await row.locator('use').getAttribute('href'), '#agent-mark-codex');
-    if (fixture.promptProjects) {
+    if (fixture.reload) {
+      await testAgentReload(page, agents, fixture.promptProjects, fixture.reload, holdNextGateway);
+    } else if (fixture.promptProjects) {
       assert(fixture.workspace, 'The prompt fixture requires TTY_LOCAL_PAGE or TTY_AGENT_WORKSPACE_SMOKE');
       await testAgentPrompts(page, agents, fixture.promptProjects);
     } else if (fixture.workspace) {
