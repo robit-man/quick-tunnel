@@ -97,7 +97,7 @@ try:
 except (ImportError, ValueError) as exc:
     sys.exit(f"Could not load GTK or AppIndicator bindings ({exc}). Run ./setup.sh to install dependencies.")
 
-for component in ("daemon", "gateway", "noise", "terminal", "serial", "qtty", "qtty_holder", "agents", "wssh", "ctl", "indicator", "update", "qr", "relay_settings", "files", "display", "screen", "guac", "audio"):
+for component in ("daemon", "gateway", "noise", "terminal", "serial", "qtty", "qtty_holder", "agents", "agent_state", "wssh", "ctl", "indicator", "update", "qr", "relay_settings", "files", "display", "screen", "guac", "audio"):
     path = Path(sys.argv[1], "src", f"cloudflared_quick_tunnel_{component}.py")
     compile(path.read_bytes(), str(path), "exec")
 PY
@@ -264,6 +264,7 @@ cat > "$manifest" <<'FILES'
 0644 src/cloudflared_quick_tunnel_qr.py /usr/local/libexec/cloudflared_quick_tunnel_qr.py
 0644 src/cloudflared_quick_tunnel_qtty_holder.py /usr/local/libexec/cloudflared_quick_tunnel_qtty_holder.py
 0644 src/cloudflared_quick_tunnel_agents.py /usr/local/libexec/cloudflared_quick_tunnel_agents.py
+0644 src/cloudflared_quick_tunnel_agent_state.py /usr/local/libexec/cloudflared_quick_tunnel_agent_state.py
 0755 src/cloudflared_quick_tunnel_update.py /usr/local/libexec/cloudflared-quick-tunnel-update
 0644 revision /usr/local/share/cloudflared-quick-tunnel/revision
 0755 src/cloudflared_quick_tunnel_ctl.py /usr/local/bin/cloudflared-quick-tunnelctl

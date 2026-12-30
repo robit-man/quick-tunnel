@@ -173,10 +173,10 @@ async def read_agent_inventory(session: TerminalSession) -> tuple[dict | None, s
             process = await asyncio.create_subprocess_exec(
                 *authenticated_ssh(session), "--", SSH_HOST, QTTY, "agents", "list", "--json",
                 stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL, limit=agents.MAX_REPLY,
+                stderr=asyncio.subprocess.DEVNULL, limit=agents.MAX_HELPER_REPLY,
             )
             try:
-                await process.stdout.readexactly(agents.MAX_REPLY + 1)
+                await process.stdout.readexactly(agents.MAX_HELPER_REPLY + 1)
                 return None, "UNAVAILABLE"
             except asyncio.IncompleteReadError as end:
                 output = json.loads(end.partial)
@@ -186,8 +186,15 @@ async def read_agent_inventory(session: TerminalSession) -> tuple[dict | None, s
                 return None, error
             result = output.get("result")
             if returncode == 0 and isinstance(result, dict):
-                return result, None
-    except (OSError, ValueError, AttributeError, RecursionError, TimeoutError):
+                # Existing v1 clients expect the original four snapshot fields.
+                visible = {key: result[key] for key in ("runtimes", "sessions", "partial", "observedAt")}
+                visible["sessions"] = [
+                    {key: value for key, value in row.items() if key in {"id", "runtimeId", "status",
+                                                                       "confidence", "cwd", "qtty", "tmux"}}
+                    for row in visible["sessions"]
+                ]
+                return visible, None
+    except (OSError, ValueError, AttributeError, KeyError, TypeError, RecursionError, TimeoutError):
         pass
     finally:
         if process is not None and process.returncode is None:

@@ -10,6 +10,12 @@ Set the account's opt-out marker at `${XDG_CONFIG_HOME:-$HOME/.config}/pointblan
 
 The preview covers passive live-process metadata on Linux. It omits saved histories, workspace assignment, native agent control, and tool access. Inventory carries no executable arguments, environment values, or transcripts. Terminal and tmux sessions keep their existing attachment behavior.
 
+## Account registry
+
+The Linux scanner keeps its latest observation set and an opaque account ID in `inventory.sqlite3` under `${XDG_STATE_HOME:-$HOME/.local/state}/quick-tunnel/agents`. The directory and database are private to the authenticated account. Inventory revisions advance when the observation set changes. When a current working directory belongs to a Git worktree, the registry assigns a stable reference to that exact worktree. This groups candidates without merging two processes or changing browser workspace layouts. The existing wire version 1 continues to carry its original snapshot fields.
+
+Agent traffic uses the relay multiplexer's configured routes, authenticated connections, carrier profiles, and fallback order. Durable state records observations and future delivery progress; it does not select routes or create a separate relay roster.
+
 ## Protocol verification
 
 The canonical schema and fixtures live in `protocols/agent-control-v1`. Copy the directory into the TTY repository and advance both companion revision pins when the protocol changes. Both CI workflows compare the protocol files against a pinned companion commit. Run the following commands with both repositories checked out.

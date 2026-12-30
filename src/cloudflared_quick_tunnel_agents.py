@@ -8,6 +8,7 @@ import os
 import re
 import select
 import socket
+import sqlite3
 import stat
 import struct
 import subprocess
@@ -25,6 +26,7 @@ COMMANDS = {
     "opencode": "opencode",
 }
 MAX_REPLY = 12000
+MAX_HELPER_REPLY = 24000
 MAX_SESSIONS = 16
 MAX_PROCESSES = 4096
 MAX_TMUX_SOCKETS = 8
@@ -256,9 +258,11 @@ def local_inventory() -> tuple[dict | None, str | None]:
     config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     if (config / "pointblank-tty/agents-disabled").exists():
         return None, "DISABLED"
+    from cloudflared_quick_tunnel_agent_state import reconcile
+
     try:
-        return snapshot(), None
-    except OSError:
+        return reconcile(snapshot()), None
+    except (OSError, ValueError, sqlite3.Error):
         return None, "UNAVAILABLE"
 
 

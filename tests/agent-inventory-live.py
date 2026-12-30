@@ -46,7 +46,7 @@ async def main():
                 f"AuthorizedKeysFile {key.with_suffix('.pub')}\nStrictModes no\n"
                 "UsePAM no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n"
                 f"AuthenticationMethods publickey\nAllowUsers {user}\nDisableForwarding yes\n"
-                f"SetEnv QTTY_DIR={work / 'holder'} XDG_CONFIG_HOME={work / 'config'}\n"
+                f"SetEnv QTTY_DIR={work / 'holder'} XDG_CONFIG_HOME={work / 'config'} XDG_STATE_HOME={work / 'state'}\n"
             )
             sshd_path = shutil.which("sshd") or "/usr/sbin/sshd"
             sshd = await asyncio.create_subprocess_exec(sshd_path, "-D", "-f", config,
@@ -146,6 +146,8 @@ async def main():
             await agent_channel.send(json.dumps(request))
             reply = json.loads(await asyncio.wait_for(agent_channel.recv(), 5))
             assert reply.get("ok") is True, reply.get("error")
+            assert set(reply["result"]) == {"observedAt", "partial", "runtimes", "sessions"}
+            assert (work / "state/quick-tunnel/agents/inventory.sqlite3").is_file()
             candidates = [row for row in reply["result"]["sessions"] if row.get("qtty") == "inventory-fixture"]
             assert len(candidates) == 1
             assert candidates[0]["runtimeId"] == "codex" and candidates[0]["cwd"] == str(work.resolve())

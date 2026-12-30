@@ -131,7 +131,7 @@ class AgentInventoryTests(unittest.TestCase):
         qtty = ROOT / "src/cloudflared_quick_tunnel_qtty.py"
         work = self.directory.resolve()
         env = dict(os.environ, QTTY_DIR=str(work / "holder"), SHELL="/bin/sh",
-                   XDG_CONFIG_HOME=str(work / "config"))
+                   XDG_CONFIG_HOME=str(work / "config"), XDG_STATE_HOME=str(work / "state"))
         executable = shutil.copyfile("/usr/bin/sleep", work / "codex")
         os.chmod(executable, 0o700)
         env["SHELL"] = str(work / "login-shell")
