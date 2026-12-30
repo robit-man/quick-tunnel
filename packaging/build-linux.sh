@@ -62,6 +62,7 @@ test -x usr/libexec/cloudflared-quick-tunnel-update
 test -f usr/lib/systemd/system/cloudflared-quick-tunnel-auto-update.timer
 grep -- '--auto-package' usr/lib/systemd/system/cloudflared-quick-tunnel-auto-update.service
 test -x usr/libexec/quick-tunnel-vault-key
+test -f usr/libexec/cloudflared_quick_tunnel_agents.py
 test -x usr/bin/qtty
 test -x usr/bin/wssh
 python3 -m py_compile usr/bin/wssh

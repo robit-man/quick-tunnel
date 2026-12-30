@@ -1,0 +1,175 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from test_core import ROOT, load_module
+
+agents = load_module("cloudflared_quick_tunnel_agents", ROOT / "src/cloudflared_quick_tunnel_agents.py")
+PROTOCOL = ROOT / "protocols/agent-control-v1"
+FIXTURES = json.loads((PROTOCOL / "fixtures.json").read_text())
+
+
+class AgentProtocolTests(unittest.TestCase):
+    def test_fixture_digest(self):
+        for line in (PROTOCOL / "SHA256SUMS").read_text().splitlines():
+            digest, filename = line.split()
+            self.assertEqual(hashlib.sha256((PROTOCOL / filename).read_bytes()).hexdigest(), digest)
+
+    def test_known_request_and_error_projection(self):
+        request = FIXTURES["request"]
+        self.assertEqual(agents.inventory_request(request), request["requestId"])
+        for invalid in FIXTURES["invalidRequestFields"]:
+            self.assertIsNone(agents.inventory_request(request | invalid), invalid)
+        self.assertEqual(agents.error_reply(request["requestId"], "AUTH_REQUIRED"), FIXTURES["failure"])
+
+
+@unittest.skipUnless(sys.platform == "linux", "Linux process inventory")
+class AgentInventoryTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        self.proc = self.directory / "proc"
+        boot = self.proc / "sys/kernel/random/boot_id"
+        boot.parent.mkdir(parents=True)
+        boot.write_text("fixture-boot")
+        self.bin = self.directory / "bin"
+        self.bin.mkdir()
+
+    def process(self, pid, uid, start=100, cwd="/project", executable="/exec/codex", name="codex"):
+        path = self.proc / str(pid)
+        path.mkdir(exist_ok=True)
+        (path / "status").write_text(f"Name:\t{name}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+        fields = ["S", "1", "200", "200"] + ["0"] * 15 + [str(start)]
+        (path / "stat").write_text(f"{pid} ({name}) " + " ".join(fields))
+        for link, target in (("exe", executable), ("cwd", cwd)):
+            (path / link).unlink(missing_ok=True)
+            (path / link).symlink_to(target)
+        return path
+
+    def inventory(self):
+        with patch.dict(os.environ, {"PATH": str(self.bin), "QTTY_DIR": str(self.directory / "absent")}):
+            return agents.snapshot(self.proc)
+
+    def test_empty_and_installed_candidate_without_live_process(self):
+        empty = self.inventory()
+        self.assertEqual((empty["sessions"], empty["runtimes"], empty["partial"]), ([], [], False))
+        executable = self.bin / "codex"
+        executable.write_text("#!/bin/sh\nexit 23\n")
+        executable.chmod(0o700)
+        self.assertEqual(self.inventory()["runtimes"], [{"runtimeId": "codex", "state": "unverified"}])
+        self.assertEqual(self.inventory()["sessions"], [])
+
+    def test_other_account_and_symlinked_pid_are_excluded(self):
+        self.process(201, os.getuid() + 1)
+        local = self.process(202, os.getuid(), cwd="/project\u202edanger")
+        (self.proc / "203").symlink_to(local)
+        rows = self.inventory()["sessions"]
+        self.assertEqual(len(rows), 1)
+        self.assertNotIn("cwd", rows[0])
+        self.assertNotIn("qtty", rows[0])
+
+    def test_process_identity_is_stable_until_pid_incarnation_changes(self):
+        self.process(201, os.getuid(), name="name with )", cwd="/same")
+        self.process(202, os.getuid(), cwd="/same", executable="/usr/bin/node")
+        rows = self.inventory()["sessions"]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(len({row["id"] for row in rows}), 2)
+        self.assertEqual(rows, self.inventory()["sessions"])
+        self.process(201, os.getuid(), start=101)
+        new_rows = self.inventory()["sessions"]
+        self.assertEqual(len({row["id"] for row in rows} & {row["id"] for row in new_rows}), 1)
+
+    def test_process_scan_and_response_are_bounded(self):
+        for pid in range(201, 201 + agents.MAX_SESSIONS + 1):
+            self.process(pid, os.getuid())
+        result = self.inventory()
+        self.assertTrue(result["partial"])
+        self.assertEqual(len(result["sessions"]), agents.MAX_SESSIONS)
+
+    @unittest.skipUnless(os.access(agents.TMUX, os.X_OK) and os.getuid() != 0, "requires non-root tmux")
+    def test_live_tmux_agent_keeps_its_pane_on_a_custom_socket(self):
+        socket_home = self.directory / f"tmux-{os.getuid()}"
+        socket_home.mkdir(mode=0o700)
+        executable = self.directory / "codex"
+        shutil.copyfile("/usr/bin/sleep", executable)
+        executable.chmod(0o700)
+        tmux_socket = socket_home / "test"
+        tmux = [agents.TMUX, "-f", os.devnull, "-S", str(tmux_socket)]
+        created = subprocess.run(
+            [*tmux, "new-session", "-d", "-P", "-F", "#{pane_pid} #{pane_id} #{session_id}",
+             "-c", self.directory, str(executable), "30"],
+            capture_output=True, check=True, timeout=3,
+        )
+        try:
+            pid, pane, session = created.stdout.decode().split()
+            boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            with patch.dict(os.environ, {"TMUX_TMPDIR": str(self.directory)}):
+                leaders = agents.tmux_session_leaders(boot)
+                row = agents.process_observation(f"/proc/{pid}", pid, boot, os.getuid(), {}, leaders)
+                self.assertIsNotNone(row)
+                self.assertEqual(row["tmux"]["paneId"], pane)
+                self.assertEqual(row["tmux"]["sessionId"], session)
+                self.assertEqual(leaders, agents.tmux_session_leaders(boot))
+        finally:
+            subprocess.run([*tmux, "kill-server"], timeout=3, capture_output=True, check=False)
+
+    @unittest.skipIf(os.getuid() == 0, "QTTY agent inventory requires a non-root account")
+    def test_live_qtty_session_is_observed_without_attachment(self):
+        from cloudflared_quick_tunnel_qtty import ask
+
+        qtty = ROOT / "src/cloudflared_quick_tunnel_qtty.py"
+        work = self.directory.resolve()
+        env = dict(os.environ, QTTY_DIR=str(work / "holder"), SHELL="/bin/sh",
+                   XDG_CONFIG_HOME=str(work / "config"))
+        executable = shutil.copyfile("/usr/bin/sleep", work / "codex")
+        os.chmod(executable, 0o700)
+        env["SHELL"] = str(work / "login-shell")
+        shell = Path(env["SHELL"])
+        shell.write_text('#!/bin/sh\nexec "$(dirname "$0")/codex" 30\n')
+        shell.chmod(0o700)
+
+        with patch.dict(os.environ, {"QTTY_DIR": env["QTTY_DIR"]}):
+            terminal = subprocess.Popen([sys.executable, str(qtty), "new", "inventory-fixture"],
+                                        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL, cwd=work, env=env)
+            try:
+                row = None
+                boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+                for _ in range(50):
+                    listing = agents.qtty_session_leaders(Path(env["QTTY_DIR"]) / "control")
+                    for pid, name in listing.items():
+                        if name == "inventory-fixture":
+                            row = agents.process_observation(f"/proc/{pid}", str(pid), boot_id, os.getuid(), listing)
+                            if row:
+                                break
+                    else:
+                        time.sleep(0.05)
+                        continue
+                    break
+                self.assertIsNotNone(row)
+                self.assertEqual(row.get("qtty"), "inventory-fixture")
+                isolated = subprocess.run([sys.executable, str(qtty), "agents", "list", "--json"],
+                                          env=env, capture_output=True, check=True, timeout=5)
+                snapshot = json.loads(isolated.stdout)["result"]
+                fixture = [row for row in snapshot["sessions"] if row.get("qtty") == "inventory-fixture"]
+                if not snapshot["partial"]:
+                    self.assertEqual([(item["runtimeId"], item["cwd"]) for item in fixture], [("codex", str(work))])
+                self.assertIsNone(terminal.poll())
+            finally:
+                try:
+                    ask({"op": "kill", "name": "inventory-fixture"}, start=False)
+                except OSError:
+                    pass
+                terminal.terminate()
+                terminal.communicate(timeout=3)

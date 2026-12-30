@@ -1,0 +1,25 @@
+# Agent inventory
+
+On Linux, run `qtty agents list --json` under the account that owns the sessions. The command queries an existing QTTY holder and existing tmux sockets under that account. It also checks PATH and reads bounded process metadata from procfs. A recognized executable or process name is an unverified runtime candidate. Multiple running candidates in the same directory can have distinct IDs. The IDs identify process incarnations within a boot.
+
+If a candidate shares a session leader with a QTTY PTY, its row includes the held session name. A candidate in a system tmux pane includes an opaque server reference and the pane and session IDs when the association is unambiguous. Older QTTY holders and tmux sockets outside the supported socket directory may only yield process rows. The scan returns up to 16 process rows and marks partial results when the process or time budget is reached.
+
+A TTY client can offer `agent_control_v1` in the normal version 1 SSH hello, fork, or resume. The gateway echoes the feature on eligible Linux sessions. Inventory uses a separate, host-only connection through the existing encrypted transport. The request must prove ownership with the active session's resume secret. The gateway runs the fixed QTTY inventory command through the authenticated OpenSSH control socket, with a three-second timeout and a 15-second per-terminal cache. The SSH channel determines the local account. Root inventory is disabled.
+
+Set the account's opt-out marker at `${XDG_CONFIG_HOME:-$HOME/.config}/pointblank-tty/agents-disabled` to disable remote and local inventory. Cached gateway snapshots expire within 15 seconds. Remove the marker to enable inventory again.
+
+The preview covers passive live-process metadata on Linux. It omits saved histories, workspace assignment, native agent control, and tool access. Inventory carries no executable arguments, environment values, or transcripts. Terminal and tmux sessions keep their existing attachment behavior.
+
+## Protocol verification
+
+The canonical schema and fixtures live in `protocols/agent-control-v1`. Copy the directory into the TTY repository and run the following commands with both repositories checked out.
+
+```sh
+diff -r quick-tunnel/protocols/agent-control-v1 tty/protocols/agent-control-v1
+(cd quick-tunnel/protocols/agent-control-v1 && sha256sum -c SHA256SUMS)
+(cd tty && npm test)
+```
+
+Quick Tunnel's `python -m unittest discover -s tests -v` verifies the digests, account filtering, request validation, the gateway path, and isolated live Linux QTTY and tmux processes.
+
+Run `python tests/agent-inventory-live.py` as a non-root Linux account with OpenSSH Server available and `/run/sshd` present. The fixture generates temporary keys, starts an isolated loopback SSH listener, queries an actual QTTY process through Noise and SSH, and checks that terminal control remains responsive.

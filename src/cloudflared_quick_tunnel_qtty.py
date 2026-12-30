@@ -26,6 +26,7 @@ import textwrap
 import time
 import tty
 from dataclasses import asdict, dataclass
+from itertools import islice
 from pathlib import Path
 
 # The installed command and its holder use the same /usr or /usr/local prefix.
@@ -229,13 +230,13 @@ def multiplexer_listing(*command: str, english: bool = False) -> list[str]:
     return result.stdout.split("\n")
 
 
-def tmux_sockets() -> list[Path]:
+def tmux_sockets(limit: int | None = None) -> list[Path]:
     directory = Path(os.environ.get("TMUX_TMPDIR") or "/tmp") / f"tmux-{os.getuid()}"
     try:
         info = directory.lstat()
         if info.st_uid != os.getuid() or not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o022:
             return []
-        entries = sorted(directory.iterdir())
+        entries = sorted(islice(directory.iterdir(), limit))
     except OSError:
         return []
     sockets = []
@@ -431,6 +432,10 @@ def main() -> int:
     parser.add_argument("--sessions", action="store_true", help="list sessions (same as qtty ls)")
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("ls", help="list sessions")
+    agents = commands.add_parser("agents", help="show passive agent inventory")
+    inventory = agents.add_subparsers(dest="agents_command", required=True)
+    inventory.add_parser("list", help="show agent candidates as JSON").add_argument(
+        "--json", action="store_true", help="emit JSON (the default)")
     cwd = commands.add_parser("cwd", help="show the current directory for a session as JSON")
     cwd.add_argument("name")
     new = commands.add_parser("new", help="start a session and attach to it")
@@ -453,6 +458,10 @@ def main() -> int:
             parser.error("session names use letters, digits, '.', '_' and '-' (up to 32)")
     if args.sessions or args.command == "ls":
         return print_sessions()
+    if args.command == "agents":
+        from cloudflared_quick_tunnel_agents import print_inventory
+
+        return print_inventory()
     if args.command == "cwd":
         directory = next((item.get("cwd") for item in sessions() if item["name"] == args.name), None)
         if directory is None:

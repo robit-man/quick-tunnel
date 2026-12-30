@@ -1,0 +1,107 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TTY agent inventory v1",
+  "oneOf": [
+    {"$ref": "#/$defs/request"},
+    {"$ref": "#/$defs/success"},
+    {"$ref": "#/$defs/failure"}
+  ],
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
+    "runtimeId": {"enum": ["freehand", "codex", "claude-code", "hermes", "opencode"]},
+    "request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "v", "requestId", "session", "resume", "method"],
+      "properties": {
+        "type": {"const": "agent-control"},
+        "v": {"const": 1},
+        "requestId": {"$ref": "#/$defs/id"},
+        "session": {"$ref": "#/$defs/id"},
+        "resume": {"type": "string", "pattern": "^[A-Za-z0-9_-]{43}$"},
+        "method": {"const": "agent.inventory.get"}
+      }
+    },
+    "inventory": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["observedAt", "partial", "runtimes", "sessions"],
+      "properties": {
+        "observedAt": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+        "partial": {"type": "boolean"},
+        "runtimes": {
+          "type": "array",
+          "maxItems": 5,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["runtimeId", "state"],
+            "properties": {
+              "runtimeId": {"$ref": "#/$defs/runtimeId"},
+              "state": {"const": "unverified"}
+            }
+          }
+        },
+        "sessions": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "runtimeId", "status", "confidence"],
+            "properties": {
+              "id": {"$ref": "#/$defs/id"},
+              "runtimeId": {"$ref": "#/$defs/runtimeId"},
+              "status": {"const": "live"},
+              "confidence": {"const": "unverified"},
+              "cwd": {"type": "string", "maxLength": 256, "pattern": "^/[^\\p{Cc}\\p{Cf}]*$"},
+              "qtty": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$"},
+              "tmux": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["serverRef", "paneId", "sessionId"],
+                "properties": {
+                  "serverRef": {"$ref": "#/$defs/id"},
+                  "paneId": {"type": "string", "pattern": "^%[0-9]{1,16}$"},
+                  "sessionId": {"type": "string", "pattern": "^[$][0-9]{1,16}$"}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "success": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "v", "requestId", "ok", "result"],
+      "properties": {
+        "type": {"const": "agent-response"},
+        "v": {"const": 1},
+        "requestId": {"$ref": "#/$defs/id"},
+        "ok": {"const": true},
+        "result": {"$ref": "#/$defs/inventory"}
+      }
+    },
+    "failure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "v", "requestId", "ok", "error"],
+      "properties": {
+        "type": {"const": "agent-response"},
+        "v": {"const": 1},
+        "requestId": {"$ref": "#/$defs/id"},
+        "ok": {"const": false},
+        "error": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["code", "message"],
+          "properties": {
+            "code": {"enum": ["INVALID_ARGUMENT", "UNSUPPORTED", "AUTH_REQUIRED", "BUSY", "UNAVAILABLE", "DISABLED"]},
+            "message": {"type": "string", "minLength": 1, "maxLength": 120}
+          }
+        }
+      }
+    }
+  }
+}

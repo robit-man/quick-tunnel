@@ -1,0 +1,268 @@
+"""Read-only Linux agent inventory for the authenticated QTTY account."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import select
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import time
+import unicodedata
+from pathlib import Path
+from shutil import which
+
+COMMANDS = {
+    "freehand": "freehand",
+    "codex": "codex",
+    "claude": "claude-code",
+    "hermes": "hermes",
+    "opencode": "opencode",
+}
+MAX_REPLY = 12000
+MAX_SESSIONS = 16
+MAX_PROCESSES = 4096
+MAX_TMUX_SOCKETS = 8
+TMUX = "/usr/bin/tmux"
+PANE = re.compile(rb"([0-9]{1,10})	(%[0-9]{1,16})	(\$[0-9]{1,16})")
+REQUEST_ID = re.compile(r"[a-f0-9]{32}")
+RESUME_SECRET = re.compile(r"[A-Za-z0-9_-]{43}")
+METHOD = "agent.inventory.get"
+ERRORS = {
+    "INVALID_ARGUMENT": "Invalid agent inventory request.",
+    "UNSUPPORTED": "This host does not support agent inventory for this request.",
+    "AUTH_REQUIRED": "Finish signing in to the terminal first.",
+    "BUSY": "Agent inventory is busy. Try again shortly.",
+    "UNAVAILABLE": "Agent inventory is unavailable.",
+    "DISABLED": "Agent inventory is disabled for this account.",
+}
+
+
+def error_reply(request_id: str, code: str) -> dict:
+    return {"type": "agent-response", "v": 1, "requestId": request_id, "ok": False,
+            "error": {"code": code, "message": ERRORS[code]}}
+
+
+def inventory_request(request: dict) -> str | None:
+    request_id = request.get("requestId")
+    if (set(request) != {"type", "v", "session", "resume", "requestId", "method"}
+            or request["type"] != "agent-control" or type(request["v"]) is not int or request["v"] != 1
+            or not isinstance(request["method"], str) or not 1 <= len(request["method"]) <= 64):
+        return None
+    for value, pattern in ((request_id, REQUEST_ID), (request["session"], REQUEST_ID),
+                           (request["resume"], RESUME_SECRET)):
+        if not isinstance(value, str) or not pattern.fullmatch(value):
+            return None
+    return request_id
+
+
+def supported() -> bool:
+    return sys.platform == "linux" and Path("/proc/sys/kernel/random/boot_id").is_file()
+
+
+def own_account() -> bool:
+    return os.getuid() == os.geteuid() and os.getuid() != 0
+
+
+def receive_exact(connection: socket.socket, size: int) -> bytes:
+    data = bytearray()
+    deadline = time.monotonic() + 0.15
+    while len(data) < size:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Holder reply timed out")
+        connection.settimeout(remaining)
+        chunk = connection.recv(size - len(data))
+        if not chunk:
+            raise OSError("Incomplete holder reply")
+        data.extend(chunk)
+    return bytes(data)
+
+
+def qtty_session_leaders(path: Path) -> dict[int, str]:
+    """Query an existing holder. Discovery never creates a holder or attaches."""
+    from cloudflared_quick_tunnel_qtty_holder import NAME_RE, frame
+
+    try:
+        directory, control = path.parent.lstat(), path.lstat()
+        if (directory.st_uid != os.getuid() or not stat.S_ISDIR(directory.st_mode)
+                or directory.st_mode & 0o077 or control.st_uid != os.getuid()
+                or not stat.S_ISSOCK(control.st_mode)):
+            return {}
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(0.15)
+            connection.connect(str(path))
+            connection.sendall(frame(b"q", b'{"op":"agent-list"}'))
+            header = receive_exact(connection, 5)
+            size = struct.unpack("!I", header[1:])[0]
+            if header[:1] != b"a" or size > MAX_REPLY:
+                return {}
+            rows = json.loads(receive_exact(connection, size)).get("sessions", [])
+        return {row["pid"]: row["name"] for row in rows
+                if type(row["pid"]) is int and row["pid"] > 0 and NAME_RE.fullmatch(row["name"])}
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError):
+        return {}
+
+
+def list_tmux_panes(path: Path, deadline: float) -> bytes:
+    with subprocess.Popen(
+        [TMUX, "-N", "-f", os.devnull, "-S", str(path), "list-panes", "-a",
+         "-F", "#{pane_pid}\t#{pane_id}\t#{session_id}"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    ) as process:
+        output = bytearray()
+        try:
+            while len(output) <= MAX_REPLY:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([process.stdout], [], [], remaining)[0]:
+                    return b""
+                data = os.read(process.stdout.fileno(), MAX_REPLY + 1 - len(output))
+                if not data:
+                    process.wait(timeout=max(0, deadline - time.monotonic()))
+                    return bytes(output) if process.returncode == 0 else b""
+                output.extend(data)
+        except subprocess.TimeoutExpired:
+            pass
+        finally:
+            if process.poll() is None:
+                process.kill()
+    return b""
+
+
+def tmux_session_leaders(boot_id: str) -> dict[int, dict]:
+    from cloudflared_quick_tunnel_qtty import tmux_sockets
+
+    if not os.access(TMUX, os.X_OK):
+        return {}
+    deadline = time.monotonic() + 0.25
+    panes = {}
+    ambiguous = set()
+    for path in tmux_sockets(MAX_TMUX_SOCKETS):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            info = path.lstat()
+            server = hashlib.sha256(os.fsencode(f"{boot_id}:{info.st_dev}:{info.st_ino}:{path}")).hexdigest()[:32]
+            rows = list_tmux_panes(path, min(deadline, time.monotonic() + 0.10))
+        except OSError:
+            continue
+        for row in rows.splitlines():
+            match = PANE.fullmatch(row)
+            if not match:
+                continue
+            pid, pane, session = match.groups()
+            pid = int(pid)
+            reference = {"serverRef": server, "paneId": pane.decode(), "sessionId": session.decode()}
+            previous = panes.setdefault(pid, reference)
+            if previous != reference:
+                ambiguous.add(pid)
+    return {pid: reference for pid, reference in panes.items() if pid not in ambiguous}
+
+
+def read_proc(directory: int, name: str) -> bytes:
+    fd = os.open(name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=directory)
+    with os.fdopen(fd, "rb") as stream:
+        return stream.read(8192)
+
+
+def process_observation(path: str, pid: str, boot_id: str, uid: int,
+                        qtty: dict[int, str], tmux: dict[int, dict] | None = None) -> dict | None:
+    directory = None
+    try:
+        # Keep reads tied to one process incarnation, even when the kernel reuses a PID.
+        directory = os.open(path, os.O_DIRECTORY | os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        if os.fstat(directory).st_uid != uid:
+            return None
+        status = read_proc(directory, "status")
+        identity = next((line.split()[1:] for line in status.splitlines() if line.startswith(b"Uid:")), [])
+        if identity != [str(uid).encode()] * 4:
+            return None
+        before = read_proc(directory, "stat")
+        command, fields = before.rsplit(b") ", 1)
+        fields = fields.split()
+        if fields[0] in (b"X", b"Z"):
+            return None
+        executable = os.readlink("exe", dir_fd=directory)
+        runtime = COMMANDS.get(Path(executable).name)
+        if runtime is None:
+            # A wrapper can set its process name. Treat it only as a candidate.
+            runtime = COMMANDS.get(command.split(b" (", 1)[1].decode("utf-8", "replace"))
+        if runtime is None:
+            return None
+        result = {
+            "id": hashlib.sha256(f"{boot_id}:{uid}:{pid}:{int(fields[19])}".encode()).hexdigest()[:32],
+            "runtimeId": runtime,
+            "status": "live",
+            "confidence": "unverified",
+        }
+        leader = int(fields[3])
+        if leader in qtty:
+            result["qtty"] = qtty[leader]
+        if tmux and leader in tmux:
+            result["tmux"] = tmux[leader]
+        try:
+            cwd = os.readlink("cwd", dir_fd=directory)
+            if (cwd.startswith("/") and len(cwd.encode("utf-8")) <= 256
+                    and all(unicodedata.category(char) not in ("Cc", "Cf") for char in cwd)):
+                result["cwd"] = cwd
+        except (OSError, UnicodeError):
+            pass
+        return result
+    except (OSError, ValueError, IndexError):
+        return None
+    finally:
+        if directory is not None:
+            os.close(directory)
+
+
+def snapshot(proc: Path = Path("/proc")) -> dict:
+    uid = os.getuid()
+    boot_id = (proc / "sys/kernel/random/boot_id").read_text().strip()
+    control = Path(os.environ.get("QTTY_DIR") or f"/tmp/qtty-{uid}") / "control"
+    qtty = qtty_session_leaders(control)
+    tmux = tmux_session_leaders(boot_id)
+    runtimes = [{"runtimeId": runtime, "state": "unverified"} for command, runtime in COMMANDS.items()
+                if which(command)]
+    sessions = []
+    partial = False
+    deadline = time.monotonic() + 0.5
+    with os.scandir(proc) as entries:
+        for index, entry in enumerate(entries):
+            if index >= MAX_PROCESSES or time.monotonic() >= deadline:
+                partial = True
+                break
+            if not entry.name.isdecimal():
+                continue
+            observation = process_observation(entry.path, entry.name, boot_id, uid, qtty, tmux)
+            if observation is None:
+                continue
+            if len(sessions) >= MAX_SESSIONS:
+                partial = True
+                break
+            sessions.append(observation)
+    return {"runtimes": runtimes, "sessions": sorted(sessions, key=lambda row: row["id"]),
+            "partial": partial, "observedAt": int(time.time())}
+
+
+def local_inventory() -> tuple[dict | None, str | None]:
+    if not supported() or not own_account():
+        return None, "UNSUPPORTED"
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    if (config / "pointblank-tty/agents-disabled").exists():
+        return None, "DISABLED"
+    try:
+        return snapshot(), None
+    except OSError:
+        return None, "UNAVAILABLE"
+
+
+def print_inventory() -> int:
+    result, error = local_inventory()
+    print(json.dumps({"error": error} if error else {"result": result}, ensure_ascii=False))
+    return int(error is not None)

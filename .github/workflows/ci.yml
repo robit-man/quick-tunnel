@@ -24,6 +24,7 @@ jobs:
             gir1.2-notify-0.7 \
             libsecp256k1-1 \
             openssh-client \
+            openssh-server \
             openssh-sftp-server \
             python3-cryptography \
             python3-gi \
@@ -40,6 +41,11 @@ jobs:
           /usr/bin/python3 -m venv --system-site-packages "$RUNNER_TEMP/test-env"
           "$RUNNER_TEMP/test-env/bin/python" -m pip install noiseprotocol==0.3.1
           "$RUNNER_TEMP/test-env/bin/python" -m unittest discover -s tests -v
+
+      - name: Validate agent inventory over loopback SSH
+        run: |
+          sudo install -d -m 0755 /run/sshd
+          "$RUNNER_TEMP/test-env/bin/python" tests/agent-inventory-live.py
 
       - name: Validate Python syntax
         run: python3 -m py_compile src/*.py

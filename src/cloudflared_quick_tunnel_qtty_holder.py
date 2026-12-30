@@ -250,6 +250,10 @@ class Holder:
 
         request = json.loads(payload) if kind == b"q" else {}
         op, name = request.get("op"), request.get("name")
+        if op == "agent-list":
+            reply(sessions=[{"name": held.name, "pid": held.pid}
+                            for held in list(self.sessions.values())[:128]])
+            return None
         if op == "list":
             reply(sessions=sorted((held.status() for held in self.sessions.values()), key=lambda s: s["created"]))
             return None

@@ -19,6 +19,7 @@ import stat
 import struct
 import sys
 import tempfile
+import time
 from http import HTTPStatus
 from pathlib import Path
 
@@ -30,6 +31,7 @@ from websockets.legacy.server import WebSocketServerProtocol, serve
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cloudflared_quick_tunnel_relay import RelayIdentity, load_identity, publish_network, publish_relay  # noqa: E402
 from cloudflared_quick_tunnel_noise import MAX_MESSAGE, SecureSocket, SecureTransportError, respond  # noqa: E402
+import cloudflared_quick_tunnel_agents as agents  # noqa: E402
 from cloudflared_quick_tunnel_brokers import ESP_FRAME_LIMIT  # noqa: E402
 from cloudflared_quick_tunnel_files import FileError, UploadRegistry, open_sftp, serve_files  # noqa: E402
 from cloudflared_quick_tunnel_display import DesktopTunnelPool, desktop_channel  # noqa: E402
@@ -156,6 +158,44 @@ def serial_command(session: TerminalSession, *args: str) -> list[str]:
         sys.executable, "-I", str(Path(__file__).with_name("cloudflared_quick_tunnel_serial.py")),
     ]
     return [*authenticated_ssh(session), "--", SSH_HOST, shlex.join([*helper, *args])]
+
+
+def agent_inventory_supported() -> bool:
+    return agents.supported() and os.access(QTTY, os.X_OK)
+
+
+async def read_agent_inventory(session: TerminalSession) -> tuple[dict | None, str | None]:
+    process = None
+    try:
+        async with asyncio.timeout(3):
+            # The account and command are selected here. The browser supplies neither.
+            process = await asyncio.create_subprocess_exec(
+                *authenticated_ssh(session), "--", SSH_HOST, QTTY, "agents", "list", "--json",
+                stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL, limit=agents.MAX_REPLY,
+            )
+            try:
+                await process.stdout.readexactly(agents.MAX_REPLY + 1)
+                return None, "UNAVAILABLE"
+            except asyncio.IncompleteReadError as end:
+                output = json.loads(end.partial)
+            returncode = await process.wait()
+            error = output.get("error")
+            if error in ("UNSUPPORTED", "DISABLED", "UNAVAILABLE"):
+                return None, error
+            result = output.get("result")
+            if returncode == 0 and isinstance(result, dict):
+                return result, None
+    except (OSError, ValueError, AttributeError, RecursionError, TimeoutError):
+        pass
+    finally:
+        if process is not None and process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            # Drain the bounded StreamReader so a paused pipe cannot delay shutdown.
+            await process.stdout.read()
+            await process.wait()
+    return None, "UNAVAILABLE"
 
 
 async def files_for_session(wire: SecureSocket, session: TerminalSession, request: dict) -> None:
@@ -440,8 +480,50 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
     ]
     sessions: dict[str, TerminalSession] = {}
     desktop_tunnels = DesktopTunnelPool()
+    agent_workers = asyncio.Semaphore(4)
 
-    def launch(user, cols, rows, remote, resumable, control, options=(), env=None):
+    async def agent_control(websocket: SecureSocket, request: dict):
+        session = owned_session(request, sessions)
+        request_id = agents.inventory_request(request)
+        if request_id is None:
+            supplied_id = request.get("requestId")
+            if isinstance(supplied_id, str) and agents.REQUEST_ID.fullmatch(supplied_id):
+                await websocket.send(json.dumps(agents.error_reply(supplied_id, "INVALID_ARGUMENT")))
+                return
+            raise ProtocolError("bad_request", agents.ERRORS["INVALID_ARGUMENT"])
+        response = {"type": "agent-response", "v": 1, "requestId": request_id, "ok": True}
+        error = None
+        if request["method"] != agents.METHOD or not session.agent_access:
+            error = "UNSUPPORTED"
+        elif (not session.attachment or session.exited or session.ending
+              or not session.control_path or not session.control_path.is_socket()):
+            error = "AUTH_REQUIRED"
+        elif session.agent_inventory and time.monotonic() - session.agent_inventory[0] < 15:
+            response["result"] = session.agent_inventory[1]
+        elif session.agent_scan_in_progress or agent_workers.locked():
+            error = "BUSY"
+        else:
+            session.agent_scan_in_progress = True
+            try:
+                async with agent_workers:
+                    result, error = await read_agent_inventory(session)
+                if session.exited or session.ending or not session.attachment:
+                    error = "AUTH_REQUIRED"
+                elif error is None:
+                    response["result"] = result
+                    session.agent_inventory = (time.monotonic(), result)
+            finally:
+                session.agent_scan_in_progress = False
+        payload = json.dumps(agents.error_reply(request_id, error) if error else response,
+                             ensure_ascii=False, separators=(",", ":"))
+        try:
+            if len(payload.encode()) > agents.MAX_REPLY:
+                raise UnicodeError("Agent reply too large")
+        except UnicodeError:
+            payload = json.dumps(agents.error_reply(request_id, "UNAVAILABLE"))
+        await websocket.send(payload)
+
+    def launch(user, cols, rows, remote, resumable, control, options=(), env=None, *, offer_agents=False):
         if len(sessions) >= MAX_SESSIONS:
             raise ProtocolError("busy", "Too many terminal sessions", 1013)
         session_id = secrets.token_hex(16)
@@ -459,6 +541,9 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
         if resumable:
             ready |= {"session": session_id, "resume": session.secret, "files": True, "serial": True,
                       "serialRemote": True, "multipath": 1}
+            if offer_agents and agent_inventory_supported():
+                session.agent_access = ready["agent_control_v1"] = True
+
             async def direct_files(wire):
                 try:
                     request = control_message(await asyncio.wait_for(wire.recv(), HELLO_TIMEOUT))
@@ -485,6 +570,7 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
         user, cols, rows = login_parameters(hello)
         remote = remote_command(hello)
         resumable = hello.get("resume") is True
+        offer_agents = hello.get("agent_control_v1") is True
         auth = hello.get("auth")
         if auth == "password" or (auth == "password-if-available" and password_target and not identity):
             if not password_target:
@@ -495,20 +581,22 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
             try:
                 session, ready = await authenticate_password(
                     websocket, user, password_target, helper,
-                    lambda options, env: launch(user, cols, rows, remote, resumable, None, options, env),
+                    lambda options, env: launch(user, cols, rows, remote, resumable, None, options, env,
+                                                offer_agents=offer_agents),
                 )
             except PasswordUnavailable:
                 if auth == "password":
                     raise
             else:
                 return session, session.claim(websocket, 0), ready
-        session, ready = launch(user, cols, rows, remote, resumable, None)
+        session, ready = launch(user, cols, rows, remote, resumable, None, offer_agents=offer_agents)
         return session, session.claim(websocket, 0), ready
 
     async def fork_session(websocket: SecureSocket, request: dict):
         parent = owned_session(request, sessions)
         cols, rows = dimensions(request)
-        session, ready = launch(parent.user, cols, rows, remote_command(request), True, parent.control_path)
+        session, ready = launch(parent.user, cols, rows, remote_command(request), True, parent.control_path,
+                                offer_agents=request.get("agent_control_v1") is True)
         return session, session.claim(websocket, 0), ready
 
     async def resume_session(websocket: SecureSocket, request: dict):
@@ -517,6 +605,9 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
         attachment = session.claim(websocket, offset)
         resumed = {"type": "resumed", "v": 1, "in": session.received, "offset": attachment.position, "serial": True,
                    "serialRemote": True, "multipath": 1}
+        session.agent_access = request.get("agent_control_v1") is True and agent_inventory_supported()
+        if session.agent_access:
+            resumed["agent_control_v1"] = True
         if session.password_host_key:
             resumed |= {"auth": "password", "hostKey": session.password_host_key, "files": True,
                         "desktop": bool(session.upgrade_desktop)}
@@ -542,7 +633,7 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
             except asyncio.TimeoutError:
                 raise ProtocolError("timeout", "Timed out waiting for terminal hello") from None
             request = control_message(message)
-            if max_frame == ESP_FRAME_LIMIT and request.get("type") in ("desktop", "files", "serial", "lane"):
+            if max_frame == ESP_FRAME_LIMIT and request.get("type") in ("desktop", "files", "serial", "lane", "agent-control"):
                 raise ProtocolError("unsupported", "This route supports terminal traffic only.")
             if request.get("type") == "lane":
                 session, offset = resume_target(request, sessions)
@@ -552,6 +643,9 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
                 claimed, _ = resume_target(request, sessions)
                 if claimed is not session:
                     raise ProtocolError("bad_request", "A parallel path can only resume its own session")
+            if request.get("type") == "agent-control":
+                await agent_control(websocket, request)
+                return
             if request.get("type") == "files":
                 await files_for_session(websocket, owned_session(request, sessions), request)
                 return
@@ -584,7 +678,7 @@ async def run_gateway(token: str, directory: Path, control: socket.socket | None
             start = {"resume": resume_session, "fork": fork_session}.get(request.get("type"), open_session)
             session, attachment, header = await start(websocket, request)
             if max_frame == ESP_FRAME_LIMIT:
-                for capability in ("desktop", "files", "serial", "serialRemote", "multipath"):
+                for capability in ("desktop", "files", "serial", "serialRemote", "multipath", "agent_control_v1"):
                     header.pop(capability, None)
             await session.serve(attachment, header)
         except ConnectionClosed:

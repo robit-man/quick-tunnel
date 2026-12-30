@@ -1,0 +1,64 @@
+{
+  "request": {
+    "type": "agent-control",
+    "v": 1,
+    "requestId": "0123456789abcdef0123456789abcdef",
+    "session": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "resume": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "method": "agent.inventory.get"
+  },
+  "success": {
+    "type": "agent-response",
+    "v": 1,
+    "requestId": "0123456789abcdef0123456789abcdef",
+    "ok": true,
+    "result": {
+      "observedAt": 1798646400,
+      "partial": false,
+      "runtimes": [{"runtimeId": "codex", "state": "unverified"}],
+      "sessions": [
+        {
+          "id": "cccccccccccccccccccccccccccccccc",
+          "runtimeId": "codex",
+          "status": "live",
+          "confidence": "unverified",
+          "cwd": "/tmp/tty-agent-fixture",
+          "qtty": "fixture"
+        },
+        {
+          "id": "dddddddddddddddddddddddddddddddd",
+          "runtimeId": "codex",
+          "status": "live",
+          "confidence": "unverified",
+          "cwd": "/tmp/tty-agent-tmux",
+          "tmux": {"serverRef": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "paneId": "%1", "sessionId": "$0"}
+        }
+      ]
+    }
+  },
+  "failure": {
+    "type": "agent-response",
+    "v": 1,
+    "requestId": "0123456789abcdef0123456789abcdef",
+    "ok": false,
+    "error": {"code": "AUTH_REQUIRED", "message": "Finish signing in to the terminal first."}
+  },
+  "invalidRequestFields": [
+    {"accountId": "another-account"},
+    {"user": "another-user"},
+    {"requestId": "unexpected"},
+    {"v": 2},
+    {"resume": "invalid"},
+    {"session": "bad"},
+    {"type": "files"}
+  ],
+  "invalidObservationFields": [
+    {"cwd": "relative"},
+    {"cwd": "/tmp/\u202ealice"},
+    {"qtty": "../another"},
+    {"tmux": {"serverRef": "/tmp/socket", "paneId": "%1", "sessionId": "$0"}},
+    {"confidence": "confirmed"},
+    {"runtimeId": "unknown"},
+    {"nativeSessionId": "unsupported"}
+  ]
+}

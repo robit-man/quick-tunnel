@@ -94,6 +94,8 @@ Choose **Unlock saved endpoints with sudo** and authenticate as your local Unix 
 On Wayland, the copy actions use `wl-copy` from the `wl-clipboard` package
 when available and falls back to the desktop's XWayland clipboard bridge.
 
+For the read-only Linux preview, see [Agent inventory](docs/agent-inventory.md) and `qtty agents list --json`.
+
 ## Install from a checkout
 
 ```bash

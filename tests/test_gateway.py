@@ -332,9 +332,9 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.05)
             self.assertEqual((await self.request("list"))["sessions"], [])
 
-    async def open_resumable(self, script: str):
+    async def open_resumable(self, script: str, **hello):
         websocket = await self.establish(await connect(self.url + "/ws/v2"))
-        await websocket.send(self.hello(resume=True))
+        await websocket.send(self.hello(resume=True, **hello))
         ready = json.loads(await websocket.recv())
         self.assertEqual((ready["type"], ready["v"]), ("ready", 1))
         return websocket, ready
@@ -343,6 +343,53 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         request = {"type": "resume", "v": 1, "session": ready["session"], "resume": ready["resume"],
                    "offset": offset, "cols": 100, "rows": 30}
         return json.dumps(request | overrides)
+
+    async def test_agent_channel_requires_ssh_ownership_and_preserves_terminal_io(self):
+        fixtures = json.loads((ROOT / "protocols/agent-control-v1/fixtures.json").read_text())
+        commands = []
+        fixture_json = json.dumps({"result": fixtures["success"]["result"]})
+        calls = []
+
+        async def scanner(*command, **options):
+            calls.append(command)
+            return await create_process("/bin/printf", "%s", fixture_json, **options)
+
+        create_process = asyncio.create_subprocess_exec
+        with (
+            self.fake_ssh("stty raw -echo && exec cat", commands),
+            patch.object(gateway, "agent_inventory_supported", return_value=True),
+            patch.object(gateway.asyncio, "create_subprocess_exec", side_effect=scanner),
+            socket.socket(socket.AF_UNIX) as master,
+        ):
+            terminal, ready = await self.open_resumable("", agent_control_v1=True)
+            self.addAsyncCleanup(terminal.close)
+            self.assertIs(ready["agent_control_v1"], True)
+            request = fixtures["request"] | {"session": ready["session"], "resume": ready["resume"]}
+
+            async def query(**changes):
+                async with self.secure_connection() as channel:
+                    await channel.send(json.dumps(request | changes))
+                    return json.loads(await asyncio.wait_for(channel.recv(), 3))
+
+            self.assertEqual(await query(), fixtures["failure"])
+            master.bind(next(arg.split("=", 1)[1] for arg in commands[0][0] if arg.startswith("ControlPath=")))
+            self.assertEqual((await query(resume="Z" * 43))["code"], "expired")
+            self.assertEqual((await query(user="another-user"))["error"]["code"], "INVALID_ARGUMENT")
+            self.assertEqual((await query(method="agent.session.launch"))["error"]["code"], "UNSUPPORTED")
+            async with connect(self.url + "/ws/v2/esp") as esp:
+                channel = await self.establish(esp)
+                await channel.send(json.dumps(request))
+                self.assertEqual(json.loads(await channel.recv())["code"], "unsupported")
+            self.assertEqual(calls, [])
+
+            self.assertEqual(await query(), fixtures["success"])
+            self.assertEqual(await query(), fixtures["success"])
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][-8:], ("-l", "ubuntu", "--", gateway.SSH_HOST,
+                                            gateway.QTTY, "agents", "list", "--json"))
+            self.assertIn("ProxyCommand=false", calls[0])
+            await terminal.send(b"terminal still works")
+            self.assertEqual(await terminal.recv(), b"terminal still works")
 
     async def test_serial_device_bridges_binary_data_and_closes_with_the_attachment(self):
         commands = []
