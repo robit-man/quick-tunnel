@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
+import {setTimeout as wait} from 'node:timers/promises';
 import {pathToFileURL} from 'node:url';
 
 const chunks = [];
@@ -63,7 +64,9 @@ try {
       await page.mouse.down();
       await page.mouse.move(destination.x + destination.width * .75, destination.y + destination.height / 2, {steps:10});
       await page.mouse.up();
-      await page.getByRole('button', {name:'Agent chat view'}).waitFor();
+      const attached = page.locator('#panes .terminal-panel[data-active="true"]');
+      await attached.getByLabel('Live agent conversation').waitFor();
+      assert.equal(await attached.getAttribute('data-desktop'), null);
       assert.equal(await page.locator('#panes .terminal-panel').count(), 2);
       await page.getByRole('button', {name:'Launch agent', exact:true}).click();
       await page.getByLabel('Framework').selectOption('claude-code');
@@ -77,7 +80,6 @@ try {
       await page.getByRole('button', {name:'Launch here'}).click();
       const launched = page.locator('#panes .terminal-panel').filter({has:page.locator('.pane-label', {hasText:/agent-[a-f0-9]+/})});
       const viewToggle = launched.getByRole('button', {name:'Agent chat view'});
-      await viewToggle.click();
       const log = launched.getByLabel('Live agent conversation');
       await log.getByText(new RegExp('active in .*project with spaces with --model browser fixture')).waitFor();
       await launched.getByLabel('Agent message').fill('sent in the chat view');
@@ -86,7 +88,87 @@ try {
       await viewToggle.click();
       await log.waitFor({state:'hidden'});
 
+      const terminalScreen = launched.locator('.xterm-screen');
+      await terminalScreen.waitFor();
+      const readTerminalSize = async label => {
+        await launched.locator('.xterm-helper-textarea').focus();
+        await page.keyboard.type(':' + label);
+        await page.keyboard.press('Enter');
+        for (let attempt = 0; attempt < 50; attempt++) {
+          try {
+            const size = (await readFile(join(fixture.project, '.' + label), 'utf8')).trim();
+            if (size) return size.split(/\s+/).map(Number);
+          } catch (error) {
+            if (error.code !== 'ENOENT') throw error;
+          }
+          await wait(80);
+        }
+        assert.fail('QTTY did not receive the raw terminal input ' + label);
+      };
+      const before = await readTerminalSize('size-before');
+      const screenBefore = await terminalScreen.boundingBox();
+      const launchId = await launched.getAttribute('id');
       await page.setViewportSize({width:1200, height:850});
+      await page.waitForFunction(({launchId, width}) => {
+        const screen = document.getElementById(launchId)?.querySelector('.xterm-screen');
+        return screen?.getBoundingClientRect().width > width;
+      }, {launchId, width:screenBefore.width});
+      const after = await readTerminalSize('size-after');
+      assert(after[1] > before[1], 'QTTY PTY columns did not grow after resizing: ' + before + ' to ' + after);
+      await viewToggle.click();
+      await log.getByText('received :size-after', {exact:false}).first().waitFor();
+      console.log('PASS raw QTTY pane input and PTY resize (' + before.join('×') + ' to ' + after.join('×') + ')');
+
+      if (fixture.modelProject) {
+        await agents.getByTitle('Codex · ' + fixture.modelProject, {exact:true}).click();
+        const codex = page.locator('#panes .terminal-panel[data-active="true"]');
+        const conversation = codex.getByLabel('Live agent conversation');
+        const draft = codex.getByLabel('Agent message');
+        const model = codex.getByRole('button', {name:'Model', exact:true});
+        const picker = codex.getByLabel('Model picker', {exact:true});
+        await conversation.waitFor();
+        await draft.fill('Unsent draft saved through model selection');
+        await model.click();
+        await picker.getByText(/Select Model and Effort/i).first().waitFor();
+        await picker.getByText(/GPT-\d/i).first().waitFor();
+        assert(await conversation.isVisible());
+        const currentChoice = picker.locator('button[aria-current="true"]');
+        const originalChoice = await currentChoice.textContent();
+        await picker.getByRole('button', {name:'Next option'}).click();
+        await currentChoice.filter({hasNotText:originalChoice}).waitFor();
+        const chosenModel = (await currentChoice.textContent()).match(/^GPT-[\d.]+ \w+/)?.[0];
+        assert(chosenModel, 'Could not read the model selected by Next option');
+        await picker.getByRole('button', {name:'Select', exact:true}).click();
+        await picker.getByText(/Select Reasoning Level/i).first().waitFor();
+        await picker.getByRole('button', {name:'Apply to this session', exact:true}).waitFor();
+        await page.keyboard.press('Escape');
+        await picker.getByText(/Select Model and Effort/i).first().waitFor();
+        await page.keyboard.press('Escape');
+        await picker.waitFor({state:'hidden'});
+        assert(await conversation.isVisible());
+        assert.equal(await draft.inputValue(), 'Unsent draft saved through model selection');
+
+        await model.click();
+        const chooseModel = picker.getByRole('button', {name:new RegExp('^' + chosenModel.replaceAll('.', '\\.') + '\\b')});
+        await chooseModel.waitFor();
+        // Clicking a different row moves the native cursor. Clicking the active
+        // row selects it, preserving the CLI’s own model confirmation flow.
+        await chooseModel.click();
+        await currentChoice.filter({hasText:chosenModel}).waitFor();
+        await chooseModel.click();
+        await picker.getByText(/Select Reasoning Level/i).first().waitFor();
+        await picker.getByRole('button', {name:'Apply to this session', exact:true}).click();
+        await picker.waitFor({state:'hidden'});
+        await model.click();
+        await chooseModel.waitFor();
+        assert((await chooseModel.textContent()).includes('(current)'));
+        await picker.getByRole('button', {name:'Cancel', exact:true}).click();
+        await picker.waitFor({state:'hidden'});
+        assert.equal(await draft.inputValue(), 'Unsent draft saved through model selection');
+        await codex.locator('.pane-minimize').click();
+        console.log('PASS live Codex /model menu, model and effort selection, cancellation, and draft preservation');
+      }
+
       for (const [provider, directory] of Object.entries(fixture.capture || {})) {
         const item = agents.getByTitle('Claude Code · ' + directory, {exact:true});
         const destination = page.locator('#panes .terminal-panel[data-active="true"]');
@@ -97,34 +179,25 @@ try {
         await page.mouse.move(target.x + target.width / 2, target.y + target.height * .88, {steps:10});
         await page.locator('.dock-target[data-highlight="true"]').waitFor();
         await page.mouse.up();
-        const chat = destination.getByRole('button', {name:'Agent chat view'});
-        await chat.waitFor().catch(async error => {
+        const conversation = destination.getByLabel('Live agent conversation');
+        await conversation.waitFor().catch(async error => {
           const activePane = await destination.evaluate(panel => ({
             id:panel.id, status:panel.querySelector('.agent-status-view')?.textContent,
             count:document.querySelectorAll('#panes .terminal-panel').length
           }));
           throw new Error(`Could not open ${provider} in the browser: ${JSON.stringify(activePane)}`, {cause:error});
         });
-        assert.equal(await chat.getAttribute('aria-pressed'), 'false');
+        assert.equal(await destination.getByRole('button', {name:'Agent chat view'}).count(), 0);
         assert.equal(await destination.getAttribute('data-desktop'), null);
-        const terminalInput = destination.locator('.xterm-helper-textarea');
-        await destination.locator('.xterm-screen').click();
-        await terminalInput.focus();
-        await page.keyboard.type('from terminal input');
-        await page.keyboard.press('Enter');
-        await chat.click();
-        const conversation = destination.getByLabel('Live agent conversation');
         await conversation.getByText(`reply to ${provider}`, {exact:false}).first().waitFor();
-        await conversation.getByText('received from terminal input', {exact:false}).first().waitFor();
         await destination.getByLabel('Agent message').fill('from chat input');
         await destination.getByRole('button', {name:'Send', exact:true}).click();
         await conversation.getByText('received from chat input', {exact:false}).first().waitFor();
         const received = await readFile(join(directory, '.received-prompts'), 'utf8');
         assert.deepEqual(received.trimEnd().split('\n'),
-          [`reply to ${provider}`, 'from terminal input', 'from chat input']);
-        await chat.click();
-        await conversation.waitFor({state:'hidden'});
+          [`reply to ${provider}`, 'from chat input']);
         await destination.locator('.pane-minimize').click();
+        console.log('PASS ' + provider + ' agent drag, Chat, and live prompt forwarding');
       }
     }
   } else {
@@ -137,4 +210,5 @@ try {
   for (const gateway of gateways) gateway.close();
   await browser.close();
 }
-console.log('PASS deployed TTY loaded actual QTTY inventory through the encrypted loopback gateway');
+console.log('PASS ' + (process.env.TTY_LOCAL_PAGE ? 'candidate' : 'deployed')
+  + ' TTY loaded actual QTTY inventory through the encrypted loopback gateway');

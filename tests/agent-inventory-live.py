@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Exercise inventory over real loopback SSH and Noise using disposable test keys."""
+"""Exercise inventory over loopback SSH and Noise with disposable test keys.
+
+TTY_REAL_CODEX_FIXTURE=1 adds an isolated Codex CLI session for the browser model picker.
+"""
 
 from __future__ import annotations
 
@@ -56,6 +59,7 @@ async def main():
                 'printf "%s\\n" "$$" > .fixture-pid\n'
                 'printf "Assistant: active in %s with %s %s\\n" "$PWD" "$1" "$2"\n'
                 'while IFS= read -r prompt; do\n'
+                '  case "$prompt" in :size-before|:size-after) stty size > ".${prompt#*:}";; esac\n'
                 '  printf "%s\\n" "$prompt" >> .received-prompts\n'
                 '  printf "Assistant: received %s\\n" "$prompt"\n'
                 'done\n'
@@ -126,6 +130,51 @@ async def main():
                 assert await asyncio.wait_for(held.wait(), 4) == 0
             finally:
                 await stop_process(held)
+
+            model_project = None
+            if os.environ.get("TTY_REAL_CODEX_FIXTURE") == "1":
+                codex = shutil.which("codex")
+                if codex is None:
+                    raise RuntimeError("TTY_REAL_CODEX_FIXTURE requires the Codex CLI.")
+                model_project = work / "model-picker-project"
+                model_project.mkdir()
+                codex_home = work / "codex-home"
+                codex_home.mkdir(mode=0o700)
+                codex_runtime = work / "codex-runtime"
+                codex_runtime.mkdir(mode=0o700)
+                (codex_home / "config.toml").write_text(
+                    'cli_auth_credentials_store = "file"\n'
+                    '[features]\ndaemon_auto_start = false\ndaemon_updates = false\n'
+                    f'[projects.{json.dumps(str(model_project))}]\ntrust_level = "trusted"\n'
+                )
+                codex_env = {
+                    "PATH": os.defpath, "HOME": str(work), "CODEX_HOME": str(codex_home),
+                    "XDG_RUNTIME_DIR": str(codex_runtime), "TERM": "xterm-256color", "LANG": "C.UTF-8",
+                    "OPENAI_BASE_URL": "http://127.0.0.1:9/v1",
+                }
+                login = subprocess.run([codex, "login", "--with-api-key"], input=b"fixture-key\n",
+                                       env=codex_env, capture_output=True, timeout=10)
+                assert login.returncode == 0, login.stderr.decode(errors="replace")
+                codex_shell = work / "codex-fixture-shell"
+                codex_shell.write_text("#!/bin/sh\nexec " + shlex.join([
+                    "env", "-i", *(f"{key}={value}" for key, value in codex_env.items()),
+                    codex, "--sandbox", "read-only", "-a", "never", "--no-alt-screen",
+                ]) + "\n")
+                codex_shell.chmod(0o700)
+                model_terminal = await asyncio.create_subprocess_exec(
+                    scanner, "new", "model-fixture", cwd=model_project,
+                    env={**env, "SHELL": str(codex_shell)},
+                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                try:
+                    async with asyncio.timeout(14):
+                        await model_terminal.stdout.readuntil(b"Ask Codex to do anything")
+                        model_terminal.stdin.write(b"\x1d")
+                        await model_terminal.stdin.drain()
+                        assert await model_terminal.wait() == 0
+                finally:
+                    await stop_process(model_terminal)
 
             token = secrets.token_urlsafe(32)
             listen_port = asyncio.get_running_loop().create_future()
@@ -294,7 +343,10 @@ async def main():
                 report = json.loads(await asyncio.wait_for(capture_channel.recv(), 5))
                 for provider, folder in capture_dirs.items():
                     matches = [item for item in report["result"]["sessions"] if item.get("cwd") == str(folder)]
-                    assert len(matches) == 1, report
+                    assert len(matches) == 1, (
+                        f"Expected exactly one {provider} fixture, found {len(matches)} "
+                        f"(partial inventory: {report['result']['partial']})"
+                    )
                     assert matches[0].get("tmux") if provider == "tmux" else matches[0].get("terminalSource") == provider
                     captured = await fork_agent({"id": matches[0]["id"]})
                     await collect(captured, f"{provider} fixture".encode())
@@ -315,6 +367,7 @@ async def main():
                 browser = await asyncio.create_subprocess_exec("node", str(script), stdin=asyncio.subprocess.PIPE)
                 payload = json.dumps({"url": ws, "token": token, "user": user, "cwd": str(work.resolve()),
                                       "project": str(project), "workspace": workspace,
+                                      "modelProject": str(model_project) if model_project else None,
                                       "capture": {provider: str(path) for provider, path in capture_dirs.items()}}).encode()
                 try:
                     await asyncio.wait_for(browser.communicate(payload), 55)
