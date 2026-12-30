@@ -12,6 +12,10 @@ const gateways = new Set();
 
 try {
   const page = await browser.newPage({viewport:{width:390, height:844}});
+  page.setDefaultTimeout(12000);
+  if (process.env.TTY_LOCAL_PAGE) {
+    await page.route(site, route => route.fulfill({path:process.env.TTY_LOCAL_PAGE, contentType:'text/html'}));
+  }
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.routeWebSocket('wss://' + host + '/ws/v2', route => {
@@ -49,6 +53,37 @@ try {
     const row = agents.getByTitle('Codex · ' + fixture.cwd, {exact:true});
     await row.waitFor();
     assert.equal(await row.locator('use').getAttribute('href'), '#agent-mark-codex');
+    if (fixture.workspace) {
+      assert.equal(await row.evaluate(element => getComputedStyle(element).userSelect), 'none');
+      const source = await row.boundingBox();
+      const destination = await page.locator('#panes .terminal-panel').first().boundingBox();
+      await page.mouse.move(source.x + source.width / 2, source.y + source.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(destination.x + destination.width * .75, destination.y + destination.height / 2, {steps:10});
+      await page.mouse.up();
+      await page.getByRole('button', {name:'Agent chat view'}).waitFor();
+      assert.equal(await page.locator('#panes .terminal-panel').count(), 2);
+      await page.getByRole('button', {name:'Launch agent', exact:true}).click();
+      await page.getByLabel('Framework').selectOption('claude-code');
+      await page.getByText('Flags', {exact:true}).click();
+      await page.getByRole('button', {name:'--model'}).click();
+      await page.getByLabel('--model value').fill('browser fixture');
+      await page.getByRole('button', {name:'Choose folder'}).click();
+      await page.getByRole('dialog', {name:'Choose a folder for Claude Code'}).waitFor();
+      await page.getByRole('button', {name:'project with spaces', exact:true}).dblclick();
+      await page.getByRole('navigation', {name:'Folder path'}).getByText('project with spaces').waitFor();
+      await page.getByRole('button', {name:'Launch here'}).click();
+      const launched = page.locator('#panes .terminal-panel').filter({has:page.locator('.pane-label', {hasText:/agent-[a-f0-9]+/})});
+      const viewToggle = launched.getByRole('button', {name:'Agent chat view'});
+      await viewToggle.click();
+      const log = launched.getByLabel('Live agent conversation');
+      await log.getByText(new RegExp('active in .*project with spaces with --model browser fixture')).waitFor();
+      await launched.getByLabel('Agent message').fill('sent in the chat view');
+      await launched.getByRole('button', {name:'Send', exact:true}).click();
+      await log.getByText('received sent in the chat view', {exact:false}).waitFor();
+      await viewToggle.click();
+      await log.waitFor({state:'hidden'});
+    }
   } else {
     await page.getByRole('button', {name:'Agents', exact:true}).click();
     const panel = page.getByRole('dialog', {name:'Agents'});

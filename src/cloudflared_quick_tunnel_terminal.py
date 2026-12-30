@@ -181,6 +181,7 @@ class TerminalSession:
         self.client_ip: str | None = None
         self.control_path = None  # OpenSSH master socket that forks reuse.
         self.agent_access = False
+        self.agent_workspace = False
         self.agent_inventory = None
         self.agent_scan_in_progress = False
         self.file_uploads = None

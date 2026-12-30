@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import pwd
@@ -11,6 +12,7 @@ import secrets
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 from contextlib import AsyncExitStack
 from pathlib import Path
@@ -40,13 +42,25 @@ async def main():
             known_hosts = work / "known_hosts"
             known_hosts.write_text(f"[127.0.0.1]:{port} " + host.with_suffix(".pub").read_text())
             user = pwd.getpwuid(os.getuid()).pw_name
+            project = work / "project with spaces"
+            project.mkdir()
+            agent = work / "claude"
+            agent.write_text(
+                '#!/bin/sh\n'
+                'if [ "$1" = --help ]; then printf "Options:\\n  --model <name>  Model name\\n"; exit; fi\n'
+                'printf "Assistant: active in %s with %s %s\\n" "$PWD" "$1" "$2"\n'
+                'while IFS= read -r prompt; do printf "Assistant: received %s\\n" "$prompt"; done\n'
+            )
+            agent.chmod(0o700)
             config = work / "sshd_config"
             config.write_text(
                 f"Port {port}\nListenAddress 127.0.0.1\nHostKey {host}\nPidFile {work / 'sshd.pid'}\n"
                 f"AuthorizedKeysFile {key.with_suffix('.pub')}\nStrictModes no\n"
                 "UsePAM no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n"
+                f"Subsystem sftp internal-sftp -d {work}\n"
                 f"AuthenticationMethods publickey\nAllowUsers {user}\nDisableForwarding yes\n"
-                f"SetEnv QTTY_DIR={work / 'holder'} XDG_CONFIG_HOME={work / 'config'} XDG_STATE_HOME={work / 'state'}\n"
+                f"SetEnv QTTY_DIR={work / 'holder'} XDG_CONFIG_HOME={work / 'config'} XDG_STATE_HOME={work / 'state'} "
+                f"PATH={work}:/usr/local/bin:/usr/bin:/bin\n"
             )
             sshd_path = shutil.which("sshd") or "/usr/sbin/sshd"
             sshd = await asyncio.create_subprocess_exec(sshd_path, "-D", "-f", config,
@@ -78,9 +92,19 @@ async def main():
             shutil.copyfile("/usr/bin/sleep", runtime)
             runtime.chmod(0o700)
             shell = work / "fixture-shell"
-            shell.write_text('#!/bin/sh\nexec "$(dirname "$0")/codex" 30\n')
+            shell.write_text('#!/bin/sh\nexec "$(dirname "$0")/codex" 90\n')
             shell.chmod(0o700)
             env = dict(os.environ, QTTY_DIR=str(work / "holder"), SHELL=str(shell))
+            async def cleanup_holder():
+                proc = await asyncio.create_subprocess_exec(
+                    sys.executable, "-c",
+                    'from cloudflared_quick_tunnel_qtty import ask, sessions\n'
+                    'for item in sessions(): ask({"op": "kill", "name": item["name"]}, start=False)\n',
+                    env={**env, "PYTHONPATH": str(qtty.parent)},
+                    stdout=asyncio.subprocess.DEVNULL,
+                )
+                await proc.wait()
+            cleanup.push_async_callback(cleanup_holder)
             held = await asyncio.create_subprocess_exec(scanner, "new", "inventory-fixture", cwd=work, env=env,
                                                        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                                                        stderr=asyncio.subprocess.DEVNULL)
@@ -91,12 +115,7 @@ async def main():
                 await held.stdin.drain()
                 assert await asyncio.wait_for(held.wait(), 4) == 0
             finally:
-                async def kill_session():
-                    process = await asyncio.create_subprocess_exec(scanner, "kill", "inventory-fixture", env=env,
-                                                                   stdout=asyncio.subprocess.DEVNULL,
-                                                                   stderr=asyncio.subprocess.DEVNULL)
-                    await process.wait()
-                cleanup.push_async_callback(kill_session)
+                await stop_process(held)
 
             token = secrets.token_urlsafe(32)
             listen_port = asyncio.get_running_loop().create_future()
@@ -126,10 +145,12 @@ async def main():
             terminal = await secure()
             await terminal.send(json.dumps({
                 "type": "hello", "v": 1, "user": user,
-                "cols": 80, "rows": 25, "resume": True, "agent_control_v1": True, "attach": "inventory-fixture",
+                "cols": 80, "rows": 25, "resume": True, "agent_control_v1": True, "agent_workspace_v1": True,
+                "attach": "inventory-fixture",
             }))
             ready = json.loads(await asyncio.wait_for(terminal.recv(), 5))
             assert ready.get("agent_control_v1") is True
+            assert ready.get("agent_workspace_v1") is True
             master = work / f"cm-{ready['session']}"
             for _ in range(60):
                 if master.is_socket():
@@ -157,16 +178,59 @@ async def main():
                 pass
             assert json.loads(frame)["type"] == "pong"
 
+            flags_channel = await secure()
+            await flags_channel.send(json.dumps(request | {
+                "requestId": secrets.token_hex(16), "method": "agent.launch.options", "runtimeId": "claude-code"
+            }))
+            flags = json.loads(await asyncio.wait_for(flags_channel.recv(), 6))
+            assert flags["result"]["help"] == "Options:\n  --model <name>  Model name\n", flags
+
+            async def fork_agent(selection):
+                pane = await secure()
+                await pane.send(json.dumps({
+                    "type": "fork", "v": 1, "session": ready["session"], "resume": ready["resume"],
+                    "cols": 80, "rows": 25, "agent_control_v1": True, "agent_workspace_v1": True, "agent": selection,
+                }))
+                response = json.loads(await asyncio.wait_for(pane.recv(), 5))
+                assert response.get("agent_workspace_v1") is True, response
+                return pane
+
+            async def collect(pane, expected):
+                output = bytearray()
+                async with asyncio.timeout(6):
+                    while expected not in output:
+                        data = await pane.recv()
+                        if isinstance(data, str):
+                            assert json.loads(data)["type"] != "exit", output.decode(errors="replace")
+                        else:
+                            output.extend(data)
+                return bytes(output)
+
+            busy = await fork_agent({"id": candidates[0]["id"]})
+            await collect(busy, b"This QTTY session already has an attached terminal.")
+            fresh = await fork_agent({
+                "runtimeId": "claude-code", "folder": base64.urlsafe_b64encode(os.fsencode(project)).decode(),
+                "argv": ["--model", "fixture model"],
+            })
+            output = await collect(fresh, f"Assistant: active in {project} with --model fixture model".encode())
+            assert b"\x1b]5379;qtty;agent-" in output
+            await fresh.send(b"reply from the same terminal\r")
+            await collect(fresh, b"Assistant: received reply from the same terminal")
+
             if os.environ.get("TTY_PLAYWRIGHT"):
+                if os.environ.get("TTY_LOCAL_PAGE"):
+                    await terminal.send(b"\x1d")
+                    await collect(terminal, b"qtty: detached from inventory-fixture")
                 script = Path(__file__).with_name("browser-agent-inventory-live.mjs")
                 browser = await asyncio.create_subprocess_exec("node", str(script), stdin=asyncio.subprocess.PIPE)
-                payload = json.dumps({"url": ws, "token": token, "user": user, "cwd": str(work.resolve())}).encode()
+                payload = json.dumps({"url": ws, "token": token, "user": user, "cwd": str(work.resolve()),
+                                      "project": str(project), "workspace": bool(os.environ.get("TTY_LOCAL_PAGE"))}).encode()
                 try:
                     await asyncio.wait_for(browser.communicate(payload), 55)
                     assert browser.returncode == 0, "Browser inventory fixture failed"
                 finally:
                     await stop_process(browser)
-    print("PASS real OpenSSH/Noise agent inventory and terminal heartbeat")
+    print("PASS real OpenSSH/Noise agent inventory, terminal attachment, launch options, and interactive launch")
 
 
 if __name__ == "__main__":

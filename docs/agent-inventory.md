@@ -10,6 +10,14 @@ Set the account's opt-out marker at `${XDG_CONFIG_HOME:-$HOME/.config}/pointblan
 
 The preview covers passive live-process metadata on Linux. Inventory carries no executable arguments, environment values, or transcripts. From a QTTY inventory row, `qtty agents attach SESSION_ID` opens the same held terminal when it is detached. The holder checks the exact observed session and refuses to replace an existing writer. This operation does not start an agent or apply to tmux, GNU Screen, or an unrelated terminal.
 
+## Agent workspaces
+
+A TTY client can negotiate `agent_workspace_v1` alongside `agent_control_v1`. Through that capability, `agent.workspace.inventory` includes the additional supported CLI candidates and the observed Git worktree path. The original `agent.inventory.get` keeps the original runtime and field set.
+
+An authenticated terminal can request `agent.launch.options` for a supported runtime. The gateway runs that framework's installed `--help` through the account's own SSH control connection. Discovery has a bounded time and output budget. The launcher sends the selected folder and argument array to a fixed QTTY command. QTTY starts the installed executable directly inside the selected folder, using the account's credentials and normal framework defaults. The new terminal stays with the QTTY holder after a browser disconnect.
+
+Opening a detached agent from TTY uses the same holder identity check as the local attach command. An attached pane can be docked inside TTY. A live process without a QTTY association remains visible in inventory.
+
 ## Account registry
 
 The Linux scanner keeps its latest observation set and an opaque account ID in `inventory.sqlite3` under `${XDG_STATE_HOME:-$HOME/.local/state}/quick-tunnel/agents`. The directory and database are private to the authenticated account. Inventory revisions advance when the observation set changes. When a current working directory belongs to a Git worktree, the registry assigns a stable reference to that exact worktree. This groups candidates without merging two processes or changing browser workspace layouts. The existing wire version 1 continues to carry its original snapshot fields.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -19,13 +20,22 @@ from datetime import datetime
 from pathlib import Path
 from shutil import which
 
-COMMANDS = {
+LEGACY_COMMANDS = {
     "freehand": "freehand",
     "codex": "codex",
     "claude": "claude-code",
     "hermes": "hermes",
     "opencode": "opencode",
 }
+COMMANDS = {
+    **LEGACY_COMMANDS,
+    "omnius": "omnius",
+    "pi": "pi",
+    "gemini": "gemini",
+    "aider": "aider",
+    "goose": "goose",
+}
+EXECUTABLES = {runtime: executable for executable, runtime in COMMANDS.items()}
 MAX_REPLY = 12000
 MAX_HELPER_REPLY = 24000
 MAX_SESSIONS = 16
@@ -39,6 +49,9 @@ PANE = re.compile(rb"([0-9]{1,10})	(%[0-9]{1,16})	(\$[0-9]{1,16})")
 REQUEST_ID = re.compile(r"[a-f0-9]{32}")
 RESUME_SECRET = re.compile(r"[A-Za-z0-9_-]{43}")
 METHOD = "agent.inventory.get"
+WORKSPACE_INVENTORY = "agent.workspace.inventory"
+OPTIONS_METHOD = "agent.launch.options"
+MAX_OPTIONS_REPLY = 65536
 ERRORS = {
     "INVALID_ARGUMENT": "Invalid agent inventory request.",
     "UNSUPPORTED": "This host does not support agent inventory for this request.",
@@ -56,7 +69,12 @@ def error_reply(request_id: str, code: str) -> dict:
 
 def inventory_request(request: dict) -> str | None:
     request_id = request.get("requestId")
-    if (set(request) != {"type", "v", "session", "resume", "requestId", "method"}
+    fields = {"type", "v", "session", "resume", "requestId", "method"}
+    if request.get("method") == OPTIONS_METHOD:
+        fields.add("runtimeId")
+        if not isinstance(request.get("runtimeId"), str) or request["runtimeId"] not in EXECUTABLES:
+            return None
+    if (set(request) != fields
             or request["type"] != "agent-control" or type(request["v"]) is not int or request["v"] != 1
             or not isinstance(request["method"], str) or not 1 <= len(request["method"]) <= 64):
         return None
@@ -65,6 +83,59 @@ def inventory_request(request: dict) -> str | None:
         if not isinstance(value, str) or not pattern.fullmatch(value):
             return None
     return request_id
+
+
+def agent_workspace_request(request: dict) -> tuple:
+    if isinstance(request, dict) and set(request) == {"id"}:
+        identifier = request["id"]
+        if isinstance(identifier, str) and REQUEST_ID.fullmatch(identifier):
+            return (identifier,)
+    if isinstance(request, dict) and set(request) == {"runtimeId", "folder", "argv"}:
+        runtime, folder, args = (request[key] for key in ("runtimeId", "folder", "argv"))
+        if (isinstance(runtime, str) and runtime in EXECUTABLES
+                and isinstance(folder, str) and 1 <= len(folder) <= 5500
+                and re.fullmatch(r"[A-Za-z0-9_=-]+", folder)
+                and isinstance(args, list) and len(args) <= 128
+                and all(isinstance(arg, str) and "\x00" not in arg for arg in args)
+                and sum(len(arg.encode("utf-8")) for arg in args) <= 8192):
+            path = base64.b64decode(folder, altchars=b"-_", validate=True)
+            if path.startswith(b"/") and b"\x00" not in path and len(path) <= 4096:
+                return runtime, os.fsdecode(path), args
+    raise ValueError("Invalid agent workspace request")
+
+
+def runtime_options(runtime: str) -> dict:
+    if not supported() or not own_account():
+        return {"error": "UNSUPPORTED"}
+    if not discovery_enabled():
+        return {"error": "DISABLED"}
+    program = which(EXECUTABLES.get(runtime, ""))
+    if not program:
+        return {"error": "UNAVAILABLE"}
+    with subprocess.Popen(
+        [program, "--help"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        env={**os.environ, "TERM": "dumb", "NO_COLOR": "1", "COLUMNS": "120"},
+    ) as process:
+        output = bytearray()
+        deadline = time.monotonic() + 3
+        try:
+            while len(output) < MAX_OPTIONS_REPLY - 1024:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([process.stdout], [], [], remaining)[0]:
+                    break
+                chunk = os.read(process.stdout.fileno(), min(4096, MAX_OPTIONS_REPLY - len(output)))
+                if not chunk:
+                    if process.wait(timeout=max(0, deadline - time.monotonic())) <= 2 and output:
+                        help_text = output.decode("utf-8", errors="replace")
+                        return {"result": {"help": help_text}}
+                    break
+                output.extend(chunk)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        finally:
+            if process.poll() is None:
+                process.kill()
+    return {"error": "UNAVAILABLE"}
 
 
 def supported() -> bool:

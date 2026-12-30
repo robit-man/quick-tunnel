@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import json
 import os
 import re
+import secrets
 import select
 import shutil
 import signal
@@ -110,7 +112,8 @@ def terminal_size() -> tuple[int, int]:
         return 80, 24
 
 
-def attach(name: str, create: bool = False, cwd: str | None = None, *, agent_ref: str | None = None) -> str:
+def attach(name: str, create: bool = False, cwd: str | None = None, *, agent_ref: str | None = None,
+           env: dict | None = None) -> str:
     """Bridge this terminal to a session. Returns why the attachment ended."""
     if os.environ.get("QTTY_SESSION"):
         print(f"qtty: already inside session {os.environ['QTTY_SESSION']}; detach with Ctrl-] first",
@@ -119,10 +122,11 @@ def attach(name: str, create: bool = False, cwd: str | None = None, *, agent_ref
     cols, rows = terminal_size()
     conn = connect(start=agent_ref is None)
     request = {"name": name, "cols": cols, "rows": rows}
-    if agent_ref is None:
-        request |= {"op": "attach", "create": create, "env": dict(os.environ), "cwd": cwd or os.getcwd()}
-    else:
+    if agent_ref is not None:
         request |= {"op": "attach-agent", "ref": agent_ref}
+    else:
+        request |= {"op": "attach", "create": create, "env": dict(os.environ) if env is None else env,
+                    "cwd": cwd or os.getcwd()}
     conn.sendall(frame(b"q", json.dumps(request).encode()))
     parser = Frames()
     frames = receive(conn, parser)
@@ -408,7 +412,29 @@ def workspace_request() -> int:
     return 0
 
 
+def exec_workspace_agent(payload: str) -> int:
+    from cloudflared_quick_tunnel_agents import EXECUTABLES, agent_workspace_request, discovery_enabled, own_account
+
+    try:
+        if not own_account() or not discovery_enabled():
+            raise ValueError("Agent workspace access is unavailable")
+        runtime, folder, options = agent_workspace_request(json.loads(payload))
+        os.chdir(folder)
+        program = shutil.which(EXECUTABLES[runtime])
+        if not program:
+            raise ValueError("The selected framework is unavailable")
+        os.environ["SHELL"] = os.environ.pop("QTTY_WORKSPACE_SHELL", "/bin/sh")
+        os.execv(program, [program, *options])
+    except (ValueError, OSError) as error:
+        print(f"qtty: {error}", file=sys.stderr)
+    return 1
+
+
 def main() -> int:
+    if len(sys.argv) == 1 and os.environ.get("QTTY_SESSION"):
+        launch = os.environ.pop("QTTY_WORKSPACE_LAUNCH", None)
+        if launch is not None:
+            return exec_workspace_agent(launch)
     parser = argparse.ArgumentParser(prog="qtty", description=__doc__.splitlines()[0])
     parser.add_argument("--sessions", action="store_true", help="list sessions (same as qtty ls)")
     commands = parser.add_subparsers(dest="command")
@@ -418,6 +444,8 @@ def main() -> int:
     inventory.add_parser("list", help="show agent candidates as JSON").add_argument(
         "--json", action="store_true", help="emit JSON (the default)")
     inventory.add_parser("attach", help="attach to an existing detached QTTY agent").add_argument("session_id")
+    inventory.add_parser("options", help="read the installed agent's CLI options").add_argument("runtime")
+    inventory.add_parser("workspace", help=argparse.SUPPRESS).add_argument("payload")
     saved = inventory.add_parser("saved", help="list metadata from a supported native history")
     saved.add_argument("runtime", choices=["freehand"])
     saved.add_argument("--json", action="store_true", help="emit JSON (the default)")
@@ -449,7 +477,10 @@ def main() -> int:
     if args.sessions or args.command == "ls":
         return print_sessions()
     if args.command == "agents":
-        from cloudflared_quick_tunnel_agents import freehand_session_metadata, print_inventory, qtty_attachment
+        from cloudflared_quick_tunnel_agents import (
+            agent_workspace_request, discovery_enabled, freehand_session_metadata, own_account,
+            print_inventory, qtty_attachment, runtime_options,
+        )
 
         if args.agents_command == "list":
             return print_inventory()
@@ -458,8 +489,32 @@ def main() -> int:
             result = freehand_session_metadata(home / "sessions")
             print(json.dumps(result))
             return int("error" in result)
+        if args.agents_command == "options":
+            try:
+                result = runtime_options(args.runtime)
+            except OSError:
+                result = {"error": "UNAVAILABLE"}
+            print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+            return int("error" in result)
         try:
-            name, reference = qtty_attachment(args.session_id)
+            if args.agents_command == "workspace":
+                if len(args.payload) > 32000 or not own_account() or not discovery_enabled():
+                    raise ValueError("Agent workspace access is unavailable")
+                selection = json.loads(base64.b64decode(args.payload, altchars=b"-_", validate=True))
+                target = agent_workspace_request(selection)
+                if len(target) == 3:
+                    _, folder, _ = target
+                    if not os.path.isdir(folder):
+                        raise ValueError("The selected folder is unavailable")
+                    env = {**os.environ, "SHELL": str(_program),
+                           "QTTY_WORKSPACE_SHELL": os.environ.get("SHELL") or "/bin/sh",
+                           "QTTY_WORKSPACE_LAUNCH": json.dumps(selection, ensure_ascii=True)}
+                    name = "agent-" + secrets.token_hex(8)
+                    return int(attach(name, create=True, cwd=folder, env=env) not in ("detached", "exited"))
+                identifier, = target
+            else:
+                identifier = args.session_id
+            name, reference = qtty_attachment(identifier)
             return int(attach(name, agent_ref=reference) not in ("detached", "exited"))
         except (ValueError, OSError) as error:
             print(f"qtty: {error}", file=sys.stderr)
