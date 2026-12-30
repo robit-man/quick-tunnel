@@ -27,6 +27,13 @@ jobs:
       - name: Verify shared agent protocol
         run: diff -r protocols/agent-control-v1 .companion/tty/protocols/agent-control-v1
 
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.23.0'
+
+      - name: Test npm installer integrity
+        run: node --test tests/npm-installer.test.mjs
+
       - name: Install validation dependencies
         run: |
           sudo apt-get update
