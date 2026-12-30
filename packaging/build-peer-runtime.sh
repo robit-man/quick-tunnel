@@ -24,7 +24,8 @@ distribution=node-$node_version-$platform
 asset=$distribution.tar.$extension
 expected=$(awk -v name="$asset" '$2 == name {print $1}' packaging/node.sha256)
 test -n "$expected"
-curl --proto '=https' --fail --silent --show-error --location --retry 3 --max-time 180 \
+curl --proto '=https' --fail --silent --show-error --location \
+    --retry 3 --retry-all-errors --retry-max-time 240 --connect-timeout 15 --max-time 180 \
     "https://nodejs.org/dist/$node_version/$asset" -o "$work/$asset"
 if command -v sha256sum >/dev/null; then
     printf '%s  %s\n' "$expected" "$work/$asset" | sha256sum -c -

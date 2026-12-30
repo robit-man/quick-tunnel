@@ -61,6 +61,7 @@ jobs:
   macos:
     needs: validate
     strategy:
+      fail-fast: false
       matrix:
         include:
           - {arch: amd64, runner: macos-15-intel}
