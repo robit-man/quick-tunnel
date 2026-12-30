@@ -97,6 +97,33 @@ class AgentInventoryTests(unittest.TestCase):
         self.assertTrue(result["partial"])
         self.assertEqual(len(result["sessions"]), agents.MAX_SESSIONS)
 
+    def test_passive_freehand_metadata_preserves_ids_without_reading_history(self):
+        root = self.directory / "freehand/sessions"
+        native_id = "20261230-090000-123abc"
+        session = root / native_id
+        session.mkdir(parents=True)
+        (session / "session.json").write_text(json.dumps({
+            "id": native_id, "cwd": "/project", "created": "2026-12-30T09:00:00+0000",
+            "title": "fixture-private-title",
+        }))
+        (session / "transcript.json").write_text("fixture-private-history")
+        rejected = root / "20261230-090001-123abc"
+        rejected.mkdir()
+        (rejected / "session.json").symlink_to(session / "session.json")
+        corrupt = root / "20261230-090002-123abc"
+        corrupt.mkdir()
+        (corrupt / "session.json").write_text("{")
+        with patch.object(agents, "own_account", return_value=True), patch.object(agents, "discovery_enabled", return_value=True):
+            result = agents.freehand_session_metadata(root)
+        self.assertEqual(result, {"sessions": [
+            {"runtimeId": "freehand", "nativeSessionId": native_id, "cwd": "/project",
+             "createdAt": "2026-12-30T09:00:00+00:00", "status": "saved"}
+        ], "partial": False})
+        alias = self.directory / "symlinked-freehand"
+        alias.symlink_to(root.parent)
+        with patch.object(agents, "own_account", return_value=True), patch.object(agents, "discovery_enabled", return_value=True):
+            self.assertEqual(agents.freehand_session_metadata(alias / "sessions"), {"error": "UNAVAILABLE"})
+
     @unittest.skipUnless(os.access(agents.TMUX, os.X_OK) and os.getuid() != 0, "requires non-root tmux")
     def test_live_tmux_agent_keeps_its_pane_on_a_custom_socket(self):
         socket_home = self.directory / f"tmux-{os.getuid()}"

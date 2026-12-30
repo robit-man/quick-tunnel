@@ -418,6 +418,9 @@ def main() -> int:
     inventory.add_parser("list", help="show agent candidates as JSON").add_argument(
         "--json", action="store_true", help="emit JSON (the default)")
     inventory.add_parser("attach", help="attach to an existing detached QTTY agent").add_argument("session_id")
+    saved = inventory.add_parser("saved", help="list metadata from a supported native history")
+    saved.add_argument("runtime", choices=["freehand"])
+    saved.add_argument("--json", action="store_true", help="emit JSON (the default)")
     mcp = commands.add_parser("mcp", help="access the local agent inventory over MCP")
     mcp_commands = mcp.add_subparsers(dest="mcp_command", required=True)
     mcp_commands.add_parser("serve", help="serve MCP over stdio").add_argument("--stdio", action="store_true", required=True)
@@ -446,10 +449,15 @@ def main() -> int:
     if args.sessions or args.command == "ls":
         return print_sessions()
     if args.command == "agents":
-        from cloudflared_quick_tunnel_agents import print_inventory, qtty_attachment
+        from cloudflared_quick_tunnel_agents import freehand_session_metadata, print_inventory, qtty_attachment
 
         if args.agents_command == "list":
             return print_inventory()
+        if args.agents_command == "saved":
+            home = Path(os.environ.get("FREEHAND_HOME") or Path.home() / ".freehand")
+            result = freehand_session_metadata(home / "sessions")
+            print(json.dumps(result))
+            return int("error" in result)
         try:
             name, reference = qtty_attachment(args.session_id)
             return int(attach(name, agent_ref=reference) not in ("detached", "exited"))

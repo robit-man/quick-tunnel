@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 import unicodedata
+from datetime import datetime
 from pathlib import Path
 from shutil import which
 
@@ -30,6 +31,9 @@ MAX_HELPER_REPLY = 24000
 MAX_SESSIONS = 16
 MAX_PROCESSES = 4096
 MAX_TMUX_SOCKETS = 8
+MAX_NATIVE_SCAN = 256
+MAX_NATIVE_RESULTS = 64
+FREEHAND_SESSION = re.compile(r"[0-9]{8}-[0-9]{6}-[a-f0-9]{6}")
 TMUX = "/usr/bin/tmux"
 PANE = re.compile(rb"([0-9]{1,10})	(%[0-9]{1,16})	(\$[0-9]{1,16})")
 REQUEST_ID = re.compile(r"[a-f0-9]{32}")
@@ -295,6 +299,81 @@ def local_inventory() -> tuple[dict | None, str | None]:
         return reconcile(snapshot()), None
     except (OSError, ValueError, sqlite3.Error):
         return None, "UNAVAILABLE"
+
+
+def freehand_session_metadata(root: Path) -> dict:
+    """Read only FreeHand's session.json records, without running the native agent."""
+    if not supported() or not own_account() or not discovery_enabled():
+        return {"error": "UNSUPPORTED"}
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    results = []
+    partial = False
+    try:
+        home_fd = os.open(root.parent, dir_flags)
+        try:
+            if os.fstat(home_fd).st_uid != os.getuid():
+                return {"error": "UNAVAILABLE"}
+            root_fd = os.open(root.name, dir_flags, dir_fd=home_fd)
+        finally:
+            os.close(home_fd)
+    except FileNotFoundError:
+        return {"sessions": results, "partial": False}
+    except OSError:
+        return {"error": "UNAVAILABLE"}
+    try:
+        if os.fstat(root_fd).st_uid != os.getuid():
+            return {"error": "UNAVAILABLE"}
+        deadline = time.monotonic() + 0.25
+        with os.scandir(root_fd) as entries:
+            for index, entry in enumerate(entries):
+                if index >= MAX_NATIVE_SCAN or time.monotonic() >= deadline:
+                    partial = True
+                    break
+                if not FREEHAND_SESSION.fullmatch(entry.name):
+                    continue
+                try:
+                    fd = os.open(entry.name, dir_flags, dir_fd=root_fd)
+                    try:
+                        if os.fstat(fd).st_uid != os.getuid():
+                            continue
+                        record = freehand_record(fd, entry.name)
+                    finally:
+                        os.close(fd)
+                except (OSError, ValueError, RecursionError):
+                    continue
+                if record is not None:
+                    results.append(record)
+    except OSError:
+        return {"error": "UNAVAILABLE"}
+    finally:
+        os.close(root_fd)
+    results.sort(key=lambda row: row["nativeSessionId"], reverse=True)
+    return {"sessions": results[:MAX_NATIVE_RESULTS], "partial": partial or len(results) > MAX_NATIVE_RESULTS}
+
+
+def freehand_record(directory: int, native_id: str) -> dict | None:
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open("session.json", flags, dir_fd=directory)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or not 0 < info.st_size <= 8192:
+            return None
+        data = source.read(8193)
+    if len(data) > 8192:
+        return None
+    metadata = json.loads(data)
+    if not isinstance(metadata, dict) or metadata.get("id") != native_id:
+        return None
+    cwd, created = metadata.get("cwd"), metadata.get("created")
+    if (not isinstance(cwd, str) or not cwd.startswith("/") or len(cwd.encode()) > 256
+            or any(unicodedata.category(char) in ("Cc", "Cf") for char in cwd)
+            or not isinstance(created, str) or len(created) > 32):
+        return None
+    timestamp = datetime.fromisoformat(created)
+    if timestamp.tzinfo is None:
+        return None
+    return {"runtimeId": "freehand", "nativeSessionId": native_id, "cwd": cwd,
+            "createdAt": timestamp.isoformat(), "status": "saved"}
 
 
 def print_inventory() -> int:
