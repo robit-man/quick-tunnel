@@ -13,6 +13,45 @@ const site = process.env.TTY_SITE_URL || 'https://tty.pointblankllc.com/';
 const host = 'inventory-fixture.trycloudflare.com';
 const gateways = new Set();
 
+async function testCodexPrompts(page, agents, projects) {
+  const scenarios = [
+    ['qtty', projects.qtty, 'tty-turn-single through the browser'],
+    ['qtty', projects.qtty, 'tty-turn-multiple through the browser\nSecond line is part of the same prompt.'],
+    ['tmux', projects.tmux, 'tty-turn-mirror through a live capture pane']
+  ];
+  let pane;
+  let currentProject;
+  for (const [provider, folder, text] of scenarios) {
+    if (currentProject !== folder) {
+      if (pane) await pane.locator('.pane-minimize').click();
+      await agents.getByTitle('Codex · ' + folder, {exact:true}).click();
+      pane = page.locator('#panes .terminal-panel[data-active="true"]');
+      currentProject = folder;
+    }
+    const conversation = pane.getByLabel('Live agent conversation');
+    await conversation.waitFor();
+    const prompt = pane.getByLabel('Agent message');
+    const label = text.split(' ')[0];
+    const acceptedTurns = async () => (await readFile(projects.log, 'utf8')).trim().split('\n').filter(Boolean)
+      .map(JSON.parse).filter(turn => turn.label === label);
+    await prompt.fill(text);
+    await prompt.press('Enter');
+    let calls = [];
+    for (let attempt = 0; attempt < 100; attempt++) {
+      calls = await acceptedTurns();
+      if (calls.length) break;
+      await wait(80);
+    }
+    assert.deepEqual(calls, [{label, text}], provider + ' must submit the exact prompt on one Enter');
+    const answer = 'Fixture assistant response for ' + label;
+    await conversation.locator('.agent-chat-message[data-role="assistant"]').filter({hasText:answer}).first().waitFor();
+    assert.equal(await conversation.locator('.agent-chat-message[data-role="user"]').filter({hasText:answer}).count(), 0);
+    await wait(500);
+    assert.deepEqual(await acceptedTurns(), [{label, text}], provider + ' must deliver each prompt once');
+    console.log('PASS ' + provider + ': one browser Enter delivered one exact Codex prompt and rendered the assistant reply (' + label + ')');
+  }
+}
+
 try {
   const page = await browser.newPage({viewport:{width:390, height:844}});
   page.setDefaultTimeout(12000);
@@ -56,7 +95,10 @@ try {
     const row = agents.getByTitle('Codex · ' + fixture.cwd, {exact:true});
     await row.waitFor();
     assert.equal(await row.locator('use').getAttribute('href'), '#agent-mark-codex');
-    if (fixture.workspace) {
+    if (fixture.promptProjects) {
+      assert(fixture.workspace, 'The prompt fixture requires TTY_LOCAL_PAGE or TTY_AGENT_WORKSPACE_SMOKE');
+      await testCodexPrompts(page, agents, fixture.promptProjects);
+    } else if (fixture.workspace) {
       assert.equal(await row.evaluate(element => getComputedStyle(element).userSelect), 'none');
       const source = await row.boundingBox();
       const destination = await page.locator('#panes .terminal-panel').first().boundingBox();
