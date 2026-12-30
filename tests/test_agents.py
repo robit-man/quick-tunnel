@@ -10,12 +10,14 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from test_core import ROOT, load_module
 
 agents = load_module("cloudflared_quick_tunnel_agents", ROOT / "src/cloudflared_quick_tunnel_agents.py")
 agent_terminal = load_module("cloudflared_quick_tunnel_agent_terminal", ROOT / "src/cloudflared_quick_tunnel_agent_terminal.py")
+gnome_terminal = load_module("cloudflared_quick_tunnel_gnome_terminal", ROOT / "src/cloudflared_quick_tunnel_gnome_terminal.py")
 PROTOCOL = ROOT / "protocols/agent-control-v1"
 FIXTURES = json.loads((PROTOCOL / "fixtures.json").read_text())
 
@@ -35,6 +37,30 @@ class AgentTerminalTests(unittest.TestCase):
         mode_off = agent_terminal.tmux_frame(b"2 1 1 0\nstatus\n  draft", size)
         self.assertTrue(mode_on.endswith(b"\x1b[?2004h\x1b[2;3H\x1b[?25h"))
         self.assertTrue(mode_off.endswith(b"\x1b[?2004l\x1b[2;3H\x1b[?25h"))
+
+    def test_gnome_reads_changing_modern_and_legacy_titles_in_single_requests(self):
+        widget = gnome_terminal.TerminalWidget.__new__(gnome_terminal.TerminalWidget)
+        widget.display = SimpleNamespace(intern_atom=lambda name: name)
+        widget.X = SimpleNamespace(AnyPropertyType=0)
+        window = Mock()
+        window.get_full_property.side_effect = ValueError("X11 property shrank between requests")
+        window.get_wm_name.side_effect = window.get_full_property.side_effect
+        long_title = b"Codex project and current task " * 3
+        marker = b"TTY terminal 0123456789abcdefabcdefab"
+        window.get_property.side_effect = [
+            SimpleNamespace(value=long_title, bytes_after=0), None,
+            SimpleNamespace(value=marker, bytes_after=0),
+            SimpleNamespace(value=marker, bytes_after=1),
+            SimpleNamespace(value=[0], bytes_after=0),
+        ]
+        self.assertEqual(widget.title(window), long_title.decode())
+        self.assertEqual(widget.title(window), marker.decode())
+        self.assertIsNone(widget.title(window), "An incomplete title must never match the attachment marker")
+        self.assertIsNone(widget.title(window), "An unexpected preferred title type must not fall back")
+        self.assertEqual([request.args[:3] for request in window.get_property.call_args_list], [
+            ("_NET_WM_NAME", 0, 0), ("_NET_WM_NAME", 0, 0), ("WM_NAME", 0, 0), ("_NET_WM_NAME", 0, 0),
+            ("_NET_WM_NAME", 0, 0),
+        ])
 
 
 class AgentProtocolTests(unittest.TestCase):

@@ -189,8 +189,15 @@ class TerminalWidget:
                     yield window
 
     def title(self, window):
-        title = self.xproperty(window, "_NET_WM_NAME")
-        return title.decode("utf-8", "replace") if isinstance(title, bytes) else window.get_wm_name()
+        # The attachment marker fits in one bounded read. A second read at a
+        # nonzero offset races VTE changing a longer title to the marker.
+        for name in ("_NET_WM_NAME", "WM_NAME"):
+            title = window.get_property(self.display.intern_atom(name), self.X.AnyPropertyType, 0, 64)
+            if title is not None:
+                if title.bytes_after or not isinstance(title.value, bytes):
+                    return None
+                return title.value.decode("utf-8", "replace")
+        return None
 
     @contextmanager
     def tag(self):
