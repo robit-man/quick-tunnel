@@ -18,16 +18,19 @@ import sys
 import termios
 import time
 import tty
+import unicodedata
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from shutil import which
 
+from cloudflared_quick_tunnel_agent_terminal import begin_snapshot, snapshot_top
 from cloudflared_quick_tunnel_desktop_session import DesktopSessionError, check_session, discover
 from cloudflared_quick_tunnel_qtty_holder import runtime_dir
 
 SOURCE = "gnome-x11"
 ACCESSIBLE = "org.a11y.atspi.Accessible"
 TEXT = "org.a11y.atspi.Text"
+SELECTION = "org.a11y.atspi.Selection"
 ROOT = "/org/a11y/atspi/accessible/root"
 KEYS = {
     "\x00": "Control+space", "\r": "Return", "\n": "Return", "\t": "Tab", "\x7f": "BackSpace", "\x08": "BackSpace", "\x1b": "Escape",
@@ -98,7 +101,7 @@ def peer_socket(owner: int) -> socket.socket:
 
 
 class TerminalWidget:
-    def __init__(self, owner: int, output: int, settings: dict) -> None:
+    def __init__(self, owner: int, output: int, settings: dict, live) -> None:
         from gi.repository import Gio, GLib
         from Xlib import X, XK, display, error
         from Xlib.ext import xtest
@@ -111,6 +114,7 @@ class TerminalWidget:
         self.display = display.Display(settings["display"])
         self.root = self.display.screen().root
         self.connection = None
+        self.window = None
         self.previous_window = None
         try:
             if not self.display.has_extension("XTEST"):
@@ -120,17 +124,20 @@ class TerminalWidget:
                 self.connection = Gio.DBusConnection.new_sync(
                     stream, None, Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT, None, None,
                 )
+            widgets = self.terminal_widgets()
             with self.tag() as marker:
-                for _ in range(16):
-                    windows = [window for window in self.windows() if self.title(window) == marker]
-                    frames = [child for child in self.children(ROOT) if self.property(child, ACCESSIBLE, "Name") == marker]
-                    if len(windows) == len(frames) == 1:
-                        candidates = self.terminals(frames[0])
-                        if len(candidates) == 1:
-                            self.window, self.frame, self.terminal = windows[0], frames[0], candidates[0]
-                            return
-                    time.sleep(.035)
-            raise ValueError("Show the agent's tab in GNOME Terminal before attaching")
+                deadline = time.monotonic() + 2
+                while live() and time.monotonic() < deadline:
+                    matches = [widget for widget in widgets
+                               if self.property(widget[1], ACCESSIBLE, "Description") == marker]
+                    if len(matches) == 1:
+                        self.frame, self.terminal, self.notebook, self.page = matches[0]
+                        return
+                    if matches:
+                        break
+                    self.mark_title(marker)
+                    time.sleep(.025)
+            raise ValueError("Could not identify the agent's GNOME Terminal tab")
         except Exception:
             self.close()
             raise
@@ -163,17 +170,35 @@ class TerminalWidget:
         # AT-SPI STATE_SHOWING is 25 in the first 32-bit state word.
         return bool(self.call(node, ACCESSIBLE, "GetState")[0] & (1 << 25))
 
-    def terminals(self, frame):
-        pending = [frame]
-        selected = []
-        for _ in range(128):
-            if not pending:
-                break
-            node = pending.pop()
-            if self.call(node, ACCESSIBLE, "GetRoleName") == "terminal" and self.showing(node):
-                selected.append(node)
-            pending.extend(self.children(node))
-        return selected
+    def terminal_widgets(self):
+        matches = []
+        for frame in self.children(ROOT):
+            pending = [(frame, None, None)]
+            for _ in range(512):
+                if not pending:
+                    break
+                node, notebook, page = pending.pop()
+                role = self.call(node, ACCESSIBLE, "GetRoleName")
+                if role == "terminal":
+                    matches.append((frame, node, notebook, page))
+                    continue
+                if role == "page tab list":
+                    notebook, page = node, None
+                elif role == "page tab":
+                    page = node
+                pending.extend((child, notebook, page) for child in self.children(node))
+        return matches
+
+    def select_target_tab(self):
+        if not self.notebook or not self.page:
+            return self.showing(self.terminal)
+        selected = self.call(self.notebook, SELECTION, "GetSelectedChild", self.GLib.Variant("(i)", (0,)))
+        if selected and selected[1] == self.page:
+            return True
+        pages = self.children(self.notebook)
+        return self.page in pages and self.call(
+            self.notebook, SELECTION, "SelectChild", self.GLib.Variant("(i)", (pages.index(self.page),))
+        )
 
     def xproperty(self, window, name):
         value = window.get_full_property(self.display.intern_atom(name), self.X.AnyPropertyType)
@@ -203,16 +228,18 @@ class TerminalWidget:
     def tag(self):
         # This writes a reversible title to the slave, as output. It never reads the PTY.
         marker = "TTY terminal " + secrets.token_hex(12)
-        os.write(self.output, f"\x1b[22;2t\x1b]2;{marker}\x07".encode())
+        os.write(self.output, b"\x1b[22;2t")
         try:
+            self.mark_title(marker)
             yield marker
         finally:
             with suppress(OSError):
                 os.write(self.output, b"\x1b[23;2t")
 
+    def mark_title(self, marker):
+        os.write(self.output, f"\x1b]2;{marker}\x1b\\".encode())
+
     def snapshot(self):
-        if not self.showing(self.terminal):
-            return "Show the agent's tab in GNOME Terminal to continue.", 0
         count = self.property(self.terminal, TEXT, "CharacterCount")
         start = max(0, count - 32768)
         text = self.call(self.terminal, TEXT, "GetText", self.GLib.Variant("(ii)", (start, count)))
@@ -269,13 +296,34 @@ class TerminalWidget:
 
     def send(self, text, live):
         keys = [(modifiers, key) for modifiers, key in self.keycodes(text) if key]
-        if not keys or not live() or not self.showing(self.terminal):
+        if not keys or not live():
             return
+        display = self.settings["display"].lstrip(":").split(".", 1)[0]
+        path = runtime_dir() / f"gnome-input-{display}.lock"
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600), "wb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if live():
+                self.send_keys(keys, live)
+
+    def send_keys(self, keys, live):
         check_session(self.settings)
         with self.tag() as marker:
-            for _ in range(12):
-                if self.title(self.window) == marker:
+            for _ in range(24):
+                if self.property(self.terminal, ACCESSIBLE, "Description") == marker:
                     break
+                self.mark_title(marker)
+                time.sleep(.02)
+            else:
+                return
+            if not self.select_target_tab():
+                return
+            for _ in range(24):
+                if self.property(self.frame, ACCESSIBLE, "Name") == marker:
+                    windows = [window for window in self.windows() if self.title(window) == marker]
+                    if len(windows) == 1:
+                        self.window = windows[0]
+                        break
+                self.mark_title(marker)
                 time.sleep(.02)
             else:
                 return
@@ -286,20 +334,26 @@ class TerminalWidget:
                 subprocess.run(["xdotool", "windowactivate", "--sync", str(self.window.id)], env=self.environment,
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                check=True, timeout=2)
-            self.call(self.terminal, "org.a11y.atspi.Component", "GrabFocus")
-            self.display.grab_server()
-            try:
-                if self.title(self.window) != marker or not self.focused() or not live():
-                    return
-                for modifiers, key in keys:
-                    for code in (*modifiers, key):
-                        self.xtest.fake_input(self.display, self.X.KeyPress, code)
-                    for code in (key, *reversed(modifiers)):
-                        self.xtest.fake_input(self.display, self.X.KeyRelease, code)
-                self.display.sync()
-            finally:
-                self.display.ungrab_server()
-                self.display.flush()
+            if not self.call(self.terminal, "org.a11y.atspi.Component", "GrabFocus"):
+                return
+            for _ in range(16):
+                self.display.grab_server()
+                try:
+                    if not self.focused() or not live():
+                        return
+                    if self.title(self.window) == marker:
+                        for modifiers, key in keys:
+                            for code in (*modifiers, key):
+                                self.xtest.fake_input(self.display, self.X.KeyPress, code)
+                            for code in (key, *reversed(modifiers)):
+                                self.xtest.fake_input(self.display, self.X.KeyRelease, code)
+                        self.display.sync()
+                        return
+                finally:
+                    self.display.ungrab_server()
+                    self.display.flush()
+                self.mark_title(marker)
+                time.sleep(.02)
 
 
 def open_gnome(target, live):
@@ -328,7 +382,7 @@ def open_gnome(target, live):
 
                 handlers = {kind: signal.signal(kind, disconnect) for kind in (signal.SIGHUP, signal.SIGTERM)}
                 try:
-                    widget = TerminalWidget(owner, output, settings)
+                    widget = TerminalWidget(owner, output, settings, live)
                     try:
                         return stream(widget, live)
                     finally:
@@ -356,18 +410,10 @@ def stream(widget, live):
                 checked = now
             text, cursor = widget.snapshot()
             dimensions = os.get_terminal_size(1)
-            frame = text, cursor, dimensions
+            source = os.get_terminal_size(widget.output)
+            frame = text, cursor, dimensions, source
             if frame != previous:
-                lines = text.split("\n")[:dimensions.lines]
-                output = bytearray(b"\x1b[?25l\x1b[?7l\x1b[0m\x1b[H\x1b[2J")
-                for row, line in enumerate(lines, 1):
-                    output += f"\x1b[{row};1H".encode() + "".join(char for char in line if char.isprintable()).encode()
-                before = text[:cursor]
-                y, x = before.count("\n") + 1, len(before.rpartition("\n")[2]) + 1
-                output += b"\x1b[?7h"
-                if y <= dimensions.lines and x <= dimensions.columns:
-                    output += f"\x1b[{y};{x}H\x1b[?25h".encode()
-                sys.stdout.buffer.write(output)
+                sys.stdout.buffer.write(gnome_frame(text, cursor, dimensions, source))
                 sys.stdout.buffer.flush()
                 previous = frame
             if select.select([0], [], [], .15)[0]:
@@ -385,3 +431,19 @@ def stream(widget, live):
         sys.stdout.buffer.write(b"\x1b[0m\x1b[?7h\x1b[?25h")
         sys.stdout.buffer.flush()
     return 0
+
+
+def gnome_frame(text, cursor, terminal, source):
+    before = text[:cursor]
+    y = before.count("\n")
+    x = sum(2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+            for char in before.rpartition("\n")[2]
+            if char.isprintable() and unicodedata.category(char) not in ("Mn", "Me"))
+    top = snapshot_top(y, source.lines, terminal.lines)
+    output = bytearray(begin_snapshot(source))
+    for row, line in enumerate(text.split("\n")[top:top + terminal.lines], 1):
+        output += f"\x1b[{row};1H".encode() + "".join(char for char in line if char.isprintable()).encode()
+    output += b"\x1b[?7h"
+    if 0 <= y - top < terminal.lines and x < terminal.columns:
+        output += f"\x1b[{y - top + 1};{x + 1}H\x1b[?25h".encode()
+    return bytes(output)

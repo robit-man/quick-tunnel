@@ -15,6 +15,17 @@ from pathlib import Path
 from shutil import which
 
 
+def begin_snapshot(source: os.terminal_size) -> bytes:
+    # TTY fits its emulator to the source without resizing the source PTY.
+    columns, rows = (max(1, min(512, value)) for value in source)
+    return f"\x1b]5379;snapshot;{columns};{rows}\x07\x1b[?25l\x1b[?7l\x1b[0m\x1b[H\x1b[2J".encode()
+
+
+def snapshot_top(cursor_row: int, source_rows: int, available_rows: int) -> int:
+    # Until the client resizes, keep the live cursor inside the copied viewport.
+    return min(max(0, cursor_row - available_rows + 1), max(0, source_rows - available_rows))
+
+
 def screen_terminal(leader: int) -> tuple[str, str, Path] | None:
     """Use the Screen window's own session leader, server and socket."""
     program = which("screen")
@@ -71,17 +82,20 @@ def open_screen(target: tuple[str, str, Path], *, browser: bool = False) -> int:
 
 def tmux_frame(capture: bytes, terminal: os.terminal_size) -> bytes:
     header, _, contents = capture.partition(b"\n")
-    x_value, y_value, cursor, *paste = header.split()
+    x_value, y_value, cursor, *metadata = header.split()
     x, y = int(x_value), int(y_value)
-    output = bytearray(b"\x1b[?25l\x1b[?7l\x1b[0m\x1b[H\x1b[2J")
-    for row, line in enumerate(contents.split(b"\n")[:terminal.lines], 1):
+    lines = contents.split(b"\n")
+    source = os.terminal_size(tuple(map(int, metadata[1:]))) if len(metadata) == 3 else terminal
+    top = snapshot_top(y, source.lines, terminal.lines)
+    output = bytearray(begin_snapshot(source))
+    for row, line in enumerate(lines[top:top + terminal.lines], 1):
         output += f"\x1b[{row};1H".encode() + line
     output += b"\x1b[0m\x1b[?7h"
-    if paste in ([b"0"], [b"1"]):
-        output += b"\x1b[?2004h" if paste == [b"1"] else b"\x1b[?2004l"
+    if metadata and metadata[0] in (b"0", b"1"):
+        output += b"\x1b[?2004h" if metadata[0] == b"1" else b"\x1b[?2004l"
     # A TUI can hide its cursor while still positioning it at the input field.
-    if 0 <= x < terminal.columns and 0 <= y < terminal.lines:
-        output += f"\x1b[{y + 1};{x + 1}H".encode()
+    if 0 <= x < terminal.columns and 0 <= y - top < terminal.lines:
+        output += f"\x1b[{y - top + 1};{x + 1}H".encode()
         if cursor == b"1":
             output += b"\x1b[?25h"
     return bytes(output)
@@ -91,7 +105,7 @@ def open_tmux(executable: str, path: Path, pane: str, live) -> int:
     """Render the indexed pane and send bytes only to it, with no tmux focus changes."""
     socket_info = path.lstat()
     command = [executable, "-N", "-f", os.devnull, "-S", str(path)]
-    dimensions = "#{cursor_x} #{cursor_y} #{cursor_flag} #{bracket_paste_flag}"
+    dimensions = "#{cursor_x} #{cursor_y} #{cursor_flag} #{bracket_paste_flag} #{pane_width} #{pane_height}"
     previous = None
     old = termios.tcgetattr(0) if os.isatty(0) else None
     if old is not None:

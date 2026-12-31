@@ -62,6 +62,32 @@ class AgentTerminalTests(unittest.TestCase):
             ("_NET_WM_NAME", 0, 0),
         ])
 
+    def test_gnome_retains_the_notebook_and_tab_for_hidden_terminals(self):
+        widget = gnome_terminal.TerminalWidget.__new__(gnome_terminal.TerminalWidget)
+        tree = {gnome_terminal.ROOT: ["frame"], "frame": ["notebook"], "notebook": ["visible", "hidden"],
+                "visible": ["visible-terminal"], "hidden": ["hidden-terminal"]}
+        roles = {"frame": "frame", "notebook": "page tab list", "visible": "page tab", "hidden": "page tab",
+                 "visible-terminal": "terminal", "hidden-terminal": "terminal"}
+        widget.children = lambda node: tree[node]
+        widget.call = lambda node, interface, method: roles[node]
+        widget.showing = Mock(return_value=False)
+        self.assertCountEqual(widget.terminal_widgets(), [("frame", "hidden-terminal", "notebook", "hidden"),
+                                                        ("frame", "visible-terminal", "notebook", "visible")])
+        widget.showing.assert_not_called()
+
+    def test_snapshot_size_and_cursor_survive_a_taller_source(self):
+        view = os.terminal_size((160, 80))
+        source = os.terminal_size((120, 94))
+        text = "earlier output\n" * 93 + "› "
+        gnome = gnome_terminal.gnome_frame(text, len(text), view, source)
+        tmux = agent_terminal.tmux_frame(b"2 93 1 0 120 94\n" + text.encode(), view)
+        for frame in (gnome, tmux):
+            self.assertTrue(frame.startswith(b"\x1b]5379;snapshot;120;94\x07"))
+            self.assertTrue(frame.endswith(b"\x1b[80;3H\x1b[?25h"))
+            self.assertIn("\x1b[80;1H› ".encode(), frame)
+        full = gnome_terminal.gnome_frame(text, len(text), source, source)
+        self.assertTrue(full.endswith(b"\x1b[94;3H\x1b[?25h"))
+
 
 class AgentProtocolTests(unittest.TestCase):
     def test_fixture_digest(self):
