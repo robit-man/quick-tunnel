@@ -17,12 +17,60 @@ from test_core import ROOT, load_module
 
 agents = load_module("cloudflared_quick_tunnel_agents", ROOT / "src/cloudflared_quick_tunnel_agents.py")
 agent_terminal = load_module("cloudflared_quick_tunnel_agent_terminal", ROOT / "src/cloudflared_quick_tunnel_agent_terminal.py")
+transcript = load_module("cloudflared_quick_tunnel_agent_transcript", ROOT / "src/cloudflared_quick_tunnel_agent_transcript.py")
 gnome_terminal = load_module("cloudflared_quick_tunnel_gnome_terminal", ROOT / "src/cloudflared_quick_tunnel_gnome_terminal.py")
 PROTOCOL = ROOT / "protocols/agent-control-v1"
 FIXTURES = json.loads((PROTOCOL / "fixtures.json").read_text())
 
 
 class AgentTerminalTests(unittest.TestCase):
+    def test_gnome_paste_is_atomic_across_fragmented_terminal_input(self):
+        decoder = gnome_terminal.TerminalInput()
+        draft = "First line\n\tSecond line\n\nLast line"
+        data = "\x1b[200~" + draft + "\x1b[201~\r"
+        self.assertEqual([event for char in data for event in decoder.feed(char)], [(draft, True), ("\r", False)])
+        self.assertEqual(list(decoder.feed("\x1b")), [])
+        self.assertEqual(list(decoder.feed("", idle=True)), [("\x1b", False)])
+        with self.assertRaises(ValueError):
+            list(decoder.feed("\x1b[200~untrusted\rinput\x1b[201~"))
+
+    def test_transcript_uses_message_events_and_preserves_code_and_whitespace(self):
+        entries = [
+            {"type": "event_msg", "payload": {"type": "item_completed", "item": {
+                "type": "UserMessage", "content": [{"type": "text", "text": "Explain this"}]}}},
+            {"type": "response_item", "payload": {"type": "message", "role": "developer", "content": "private"}},
+            {"type": "event_msg", "payload": {"type": "item_completed", "item": {
+                "type": "AgentMessage", "content": [{"type": "Text", "text": "Answer\n\n    code()"}]}}},
+            {"type": "event_msg", "payload": {"type": "item_completed", "item": {
+                "type": "CommandExecution", "content": [{"type": "Text", "text": "tool result"}]}}},
+        ]
+        with tempfile.TemporaryFile() as file:
+            file.write(b"".join(json.dumps(entry).encode() + b"\n" for entry in entries))
+            file.write(b'{"type":')
+            self.assertEqual(transcript.read_messages(file, "codex"), [
+                {"role": "user", "text": "Explain this"}, {"role": "assistant", "text": "Answer\n\n    code()"}])
+            offset = file.tell()
+            file.seek(0, os.SEEK_END)
+            file.write(b'"event_msg","payload":{"type":"agent_message","message":"Complete"}}\n')
+            self.assertEqual(transcript.read_messages(file, "codex", offset), [{"role": "assistant", "text": "Complete"}])
+        self.assertEqual(transcript.message({"type": "message", "message": {"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "internal"}, {"type": "text", "text": "Visible"}]}}, "pi"),
+            {"role": "assistant", "text": "Visible"})
+
+    def test_shared_writer_requires_unique_visible_text(self):
+        answer = "A detailed response containing several words " + "and a second independent sentence with more content. " * 2
+        messages = [{"role": "assistant", "text": answer}]
+        self.assertTrue(transcript.matches_view(messages, answer.replace("response", "**response**\n  ")))
+        self.assertFalse(transcript.matches_view(messages, "A detailed response containing several words"))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            for name in ("one", "two"):
+                (path / name).write_text(json.dumps({"type": "event_msg", "payload": {
+                    "type": "agent_message", "message": answer}}) + "\n")
+            reader = transcript.LiveTranscript(path, "codex", str(path))
+            with patch.object(transcript, "journals", return_value=[path / "one", path / "two"]):
+                self.assertIsNone(reader.locate(answer))
+
     def test_tmux_preserves_hidden_input_cursor_on_older_versions(self):
         size = os.terminal_size((80, 24))
         frame = agent_terminal.tmux_frame(b"3 1 0 \nstatus\n   draft\nfooter", size)

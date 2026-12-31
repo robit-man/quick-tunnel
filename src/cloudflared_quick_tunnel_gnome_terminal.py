@@ -41,9 +41,50 @@ KEYS = {
     **{f"\x1b[{suffix}~": f"F{index}" for index, suffix in enumerate((15, 17, 18, 19, 20, 21, 23, 24), 5)},
 }
 KEY_SEQUENCE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|O[@-~]|[^\x1b])|[\s\S]")
-INCOMPLETE_KEY = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*|O)?\Z")
+INCOMPLETE_KEY = re.compile(r"\x1b(?:\[[0-?]*[ -/]*|O)?\Z")
 MODIFIED_KEY = re.compile(r"\x1b\[1;([2-8])([A-DFHP-S])")
 PTS = re.compile(r"/dev/pts/[0-9]+")
+PASTE_BEGIN = "\x1b[200~"
+PASTE_END = "\x1b[201~"
+MAX_PASTE_BYTES = 65536
+
+
+class TerminalInput:
+    """Keep a pasted draft separate from keypresses across arbitrary PTY reads."""
+
+    def __init__(self):
+        self.pending = ""
+        self.pasting = False
+
+    def feed(self, text, *, idle=False):
+        self.pending += text
+        while self.pending:
+            if self.pasting:
+                body, end, rest = self.pending.partition(PASTE_END)
+                if len(body.encode()) > MAX_PASTE_BYTES:
+                    raise ValueError("The terminal paste is too large")
+                if not end:
+                    return
+                if not body or re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", body):
+                    raise ValueError("Invalid terminal paste")
+                self.pending = rest
+                self.pasting = False
+                yield body, True
+            else:
+                keys, start, rest = self.pending.partition(PASTE_BEGIN)
+                if start:
+                    self.pending = rest
+                    self.pasting = True
+                else:
+                    # A partial delimiter can also be a standalone Escape key.
+                    partial = None if idle else INCOMPLETE_KEY.search(keys)
+                    self.pending = partial[0] if partial else ""
+                    if partial:
+                        keys = keys[:partial.start()]
+                if keys:
+                    yield keys, False
+                if not start:
+                    return
 
 
 def gnome_terminal(leader: int, device: int) -> tuple[int, Path] | None:
@@ -294,18 +335,18 @@ class TerminalWidget:
             window = window.query_tree().parent
         return False
 
-    def send(self, text, live):
-        keys = [(modifiers, key) for modifiers, key in self.keycodes(text) if key]
-        if not keys or not live():
+    def send(self, text, live, paste=False):
+        keys = [] if paste else [(modifiers, key) for modifiers, key in self.keycodes(text) if key]
+        if not (keys or paste) or not live():
             return
         display = self.settings["display"].lstrip(":").split(".", 1)[0]
         path = runtime_dir() / f"gnome-input-{display}.lock"
         with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600), "wb") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if live():
-                self.send_keys(keys, live)
+                self.send_keys(keys, live, text if paste else None)
 
-    def send_keys(self, keys, live):
+    def send_keys(self, keys, live, paste=None):
         check_session(self.settings)
         with self.tag() as marker:
             for _ in range(24):
@@ -342,6 +383,8 @@ class TerminalWidget:
                     if not self.focused() or not live():
                         return
                     if self.title(self.window) == marker:
+                        if paste is not None:
+                            break
                         for modifiers, key in keys:
                             for code in (*modifiers, key):
                                 self.xtest.fake_input(self.display, self.X.KeyPress, code)
@@ -354,9 +397,74 @@ class TerminalWidget:
                     self.display.flush()
                 self.mark_title(marker)
                 time.sleep(.02)
+            else:
+                return
+            self.paste(paste, live)
+
+    def paste(self, text, live):
+        """Send one text drop to the selected VTE without touching either desktop clipboard."""
+        from Xlib.protocol.event import ClientMessage, SelectionNotify
+
+        display, window, X = self.display, self.window, self.X
+        atom = display.intern_atom
+        selection = atom("XdndSelection")
+        target = atom("UTF8_STRING")
+        action = atom("XdndActionCopy")
+        aware = window.get_full_property(atom("XdndAware"), X.AnyPropertyType)
+        if not aware or aware.value[0] < 5 or display.get_selection_owner(selection):
+            raise ValueError("GNOME Terminal cannot receive a paste right now")
+        # GTK requests the text on a temporary window from the same X client.
+        client = next((c for c in display.res_query_clients().clients
+                       if window.id & ~c.resource_mask == c.resource_base), None)
+        if client is None:
+            raise ValueError("Could not verify the terminal paste target")
+        source = self.root.create_window(0, 0, 1, 1, 0, 0, X.InputOnly, X.CopyFromParent)
+
+        def send(kind, *fields):
+            event = ClientMessage(window=window, client_type=atom("Xdnd" + kind),
+                                  data=(32, [source.id, *fields, *([0] * (4 - len(fields)))]))
+            window.send_event(event)
+            display.flush()
+
+        try:
+            source.set_selection_owner(selection, X.CurrentTime)
+            send("Enter", 5 << 24, target, atom("text/plain;charset=utf-8"), atom("text/plain"))
+            box = window.get_geometry()
+            point = self.root.translate_coords(window, box.width // 2, box.height // 2)
+            send("Position", 0, (point.x & 65535) << 16 | point.y & 65535, X.CurrentTime, action)
+            deadline = time.monotonic() + 2
+            dropped = delivered = False
+            while live() and time.monotonic() < deadline:
+                if not display.pending_events() and not select.select([display.fileno()], [], [], .05)[0]:
+                    continue
+                event = display.next_event()
+                if event.type == X.ClientMessage and event.data[1][0] == window.id:
+                    if event.client_type == atom("XdndStatus") and not dropped and event.data[1][1] & 1:
+                        if not self.focused() or not self.showing(self.terminal):
+                            break
+                        send("Drop", 0, X.CurrentTime)
+                        dropped = True
+                    elif event.client_type == atom("XdndFinished"):
+                        if delivered and event.data[1][1] & 1:
+                            return
+                        break
+                if (event.type == X.SelectionRequest and dropped and not delivered
+                        and event.selection == selection and event.target == target and event.property
+                        and event.requestor.id & ~client.resource_mask == client.resource_base):
+                    if not self.focused() or not self.showing(self.terminal):
+                        break
+                    event.requestor.change_property(event.property, target, 8, text.encode())
+                    event.requestor.send_event(SelectionNotify(time=event.time, requestor=event.requestor,
+                                                               selection=selection, target=target, property=event.property))
+                    display.flush()
+                    delivered = True
+            raise ValueError("GNOME Terminal did not confirm the paste")
+        finally:
+            source.destroy()
+            display.flush()
 
 
-def open_gnome(target, live):
+def open_gnome(target, live, transcript=None):
     owner, path = target
     from gi.repository import GLib
     from Xlib import error
@@ -384,7 +492,7 @@ def open_gnome(target, live):
                 try:
                     widget = TerminalWidget(owner, output, settings, live)
                     try:
-                        return stream(widget, live)
+                        return stream(widget, live, transcript)
                     finally:
                         widget.close()
                 finally:
@@ -396,8 +504,10 @@ def open_gnome(target, live):
         raise ValueError("Could not keep the GNOME Terminal tab attached") from issue
 
 
-def stream(widget, live):
+def stream(widget, live, transcript=None):
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    terminal_input = TerminalInput()
+    paste = widget.display.has_extension("X-Resource") and hasattr(widget.display, "res_query_clients")
     previous = None
     checked = 0.0
     saved = termios.tcgetattr(0)
@@ -413,19 +523,23 @@ def stream(widget, live):
             source = os.get_terminal_size(widget.output)
             frame = text, cursor, dimensions, source
             if frame != previous:
-                sys.stdout.buffer.write(gnome_frame(text, cursor, dimensions, source))
+                sys.stdout.buffer.write(gnome_frame(text, cursor, dimensions, source, paste=paste))
                 sys.stdout.buffer.flush()
                 previous = frame
-            if select.select([0], [], [], .15)[0]:
-                data = os.read(0, 256)
+            if transcript:
+                update = transcript.update(text)
+                if update:
+                    os.write(1, update)
+            delay = .03 if terminal_input.pending and not terminal_input.pasting else .15
+            if select.select([0], [], [], delay)[0]:
+                data = os.read(0, 4096)
                 if not data:
                     break
-                while len(data) < 1024 and INCOMPLETE_KEY.search(data) and select.select([0], [], [], .02)[0]:
-                    continuation = os.read(0, 64)
-                    if not continuation:
-                        break
-                    data += continuation
-                widget.send(decoder.decode(data), live)
+            else:
+                data = b""
+            for content, pasted in terminal_input.feed(decoder.decode(data), idle=not data):
+                if not pasted or paste:
+                    widget.send(content, live, paste=pasted)
     finally:
         termios.tcsetattr(0, termios.TCSADRAIN, saved)
         sys.stdout.buffer.write(b"\x1b[0m\x1b[?7h\x1b[?25h")
@@ -433,14 +547,14 @@ def stream(widget, live):
     return 0
 
 
-def gnome_frame(text, cursor, terminal, source):
+def gnome_frame(text, cursor, terminal, source, *, paste=False):
     before = text[:cursor]
     y = before.count("\n")
     x = sum(2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
             for char in before.rpartition("\n")[2]
             if char.isprintable() and unicodedata.category(char) not in ("Mn", "Me"))
     top = snapshot_top(y, source.lines, terminal.lines)
-    output = bytearray(begin_snapshot(source))
+    output = bytearray(begin_snapshot(source, paste=paste))
     for row, line in enumerate(text.split("\n")[top:top + terminal.lines], 1):
         output += f"\x1b[{row};1H".encode() + "".join(char for char in line if char.isprintable()).encode()
     output += b"\x1b[?7h"

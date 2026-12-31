@@ -15,10 +15,11 @@ from pathlib import Path
 from shutil import which
 
 
-def begin_snapshot(source: os.terminal_size) -> bytes:
+def begin_snapshot(source: os.terminal_size, *, paste=False) -> bytes:
     # TTY fits its emulator to the source without resizing the source PTY.
     columns, rows = (max(1, min(512, value)) for value in source)
-    return f"\x1b]5379;snapshot;{columns};{rows}\x07\x1b[?25l\x1b[?7l\x1b[0m\x1b[H\x1b[2J".encode()
+    capability = ";paste" if paste else ""
+    return f"\x1b]5379;snapshot;{columns};{rows}{capability}\x07\x1b[?25l\x1b[?7l\x1b[0m\x1b[H\x1b[2J".encode()
 
 
 def snapshot_top(cursor_row: int, source_rows: int, available_rows: int) -> int:
@@ -101,7 +102,7 @@ def tmux_frame(capture: bytes, terminal: os.terminal_size) -> bytes:
     return bytes(output)
 
 
-def open_tmux(executable: str, path: Path, pane: str, live) -> int:
+def open_tmux(executable: str, path: Path, pane: str, live, transcript=None) -> int:
     """Render the indexed pane and send bytes only to it, with no tmux focus changes."""
     socket_info = path.lstat()
     command = [executable, "-N", "-f", os.devnull, "-S", str(path)]
@@ -126,6 +127,10 @@ def open_tmux(executable: str, path: Path, pane: str, live) -> int:
                 sys.stdout.buffer.write(tmux_frame(capture, terminal))
                 sys.stdout.buffer.flush()
                 previous = frame
+            if transcript:
+                update = transcript.update(re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", capture.decode(errors="replace")))
+                if update:
+                    os.write(1, update)
             if select.select([0], [], [], .15)[0]:
                 data = os.read(0, 1024)
                 if not data or not live():

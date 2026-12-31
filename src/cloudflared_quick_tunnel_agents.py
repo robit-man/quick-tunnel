@@ -372,7 +372,7 @@ def discovery_enabled() -> bool:
     return not (config / "pointblank-tty/agents-disabled").exists()
 
 
-def agent_attachment(session_id: str):
+def agent_attachment(session_id: str, *, browser=False):
     """Resolve a live ID to an owned terminal. Terminal handles stay on the host."""
     if not REQUEST_ID.fullmatch(session_id) or not supported() or not own_account() or not discovery_enabled():
         raise ValueError("Agent attachment is unavailable for this account")
@@ -381,12 +381,17 @@ def agent_attachment(session_id: str):
     if not observed["sessions"]:
         raise ValueError("The agent process is no longer available")
     row = observed["sessions"][0]
+    pid = row["pid"]
+    path = Path("/proc") / pid
+    transcript = None
+    if browser and row["runtimeId"] in ("codex", "pi") and row.get("cwd"):
+        from cloudflared_quick_tunnel_agent_transcript import LiveTranscript
+
+        transcript = LiveTranscript(path, row["runtimeId"], row["cwd"])
     if row.get("qtty"):
         for name, reference in bindings.values():
             if name == row["qtty"] and reference:
-                return "qtty", (name, reference)
-    pid = row["pid"]
-    path = Path("/proc") / pid
+                return "qtty", (name, reference, transcript)
     boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 
     def live():
@@ -397,7 +402,7 @@ def agent_attachment(session_id: str):
     if mux:
         for server, socket_path in tmux_servers(boot_id):
             if server == mux["serverRef"] and live():
-                return "tmux", (TMUX, socket_path, mux["paneId"], live)
+                return "tmux", (TMUX, socket_path, mux["paneId"], live, transcript)
     if row.get("terminalSource") == "screen":
         from cloudflared_quick_tunnel_agent_terminal import screen_terminal
 
@@ -419,7 +424,7 @@ def agent_attachment(session_id: str):
             return fields[3:5] == initial[3:5] and fields[2] == fields[5]
 
         if terminal and foreground():
-            return "gnome-x11", (terminal, foreground)
+            return "gnome-x11", (terminal, foreground, transcript)
     raise ValueError("The agent's terminal is no longer available for attachment.")
 
 

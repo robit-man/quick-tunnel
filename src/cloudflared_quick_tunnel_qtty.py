@@ -113,7 +113,7 @@ def terminal_size() -> tuple[int, int]:
 
 
 def attach(name: str, create: bool = False, cwd: str | None = None, *, agent_ref: str | None = None,
-           env: dict | None = None) -> str:
+           env: dict | None = None, transcript=None) -> str:
     """Bridge this terminal to a session. Returns why the attachment ended."""
     if os.environ.get("QTTY_SESSION"):
         print(f"qtty: already inside session {os.environ['QTTY_SESSION']}; detach with Ctrl-] first",
@@ -154,7 +154,11 @@ def attach(name: str, create: bool = False, cwd: str | None = None, *, agent_ref
                 elif kind == b"k":
                     return (reason := "taken")
             pending = []
-            ready = select.select([0, conn, wake_read], [], [])[0]
+            if transcript:
+                update = transcript.update("")
+                if update:
+                    os.write(1, update)
+            ready = select.select([0, conn, wake_read], [], [], .5 if transcript else None)[0]
             if wake_read in ready:
                 os.read(wake_read, 64)
                 cols, rows = terminal_size()
@@ -515,7 +519,7 @@ def main() -> int:
                 identifier, = target
             else:
                 identifier = args.session_id
-            source, target = agent_attachment(identifier)
+            source, target = agent_attachment(identifier, browser=args.agents_command == "workspace")
             if source == "tmux":
                 from cloudflared_quick_tunnel_agent_terminal import open_tmux
 
@@ -528,8 +532,8 @@ def main() -> int:
                 from cloudflared_quick_tunnel_gnome_terminal import open_gnome
 
                 return open_gnome(*target)
-            name, reference = target
-            return int(attach(name, agent_ref=reference) not in ("detached", "exited"))
+            name, reference, transcript = target
+            return int(attach(name, agent_ref=reference, transcript=transcript) not in ("detached", "exited"))
         except (ValueError, OSError) as error:
             print(f"qtty: {error}", file=sys.stderr)
             return 1
