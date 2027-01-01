@@ -36,6 +36,20 @@ COMMANDS = {
     "goose": "goose",
 }
 EXECUTABLES = {runtime: executable for executable, runtime in COMMANDS.items()}
+
+
+def agent_program(runtime: str) -> str | None:
+    # A noninteractive SSH command usually misses the user's Node installation.
+    home = Path.home()
+    paths = [os.environ.get("PATH", os.defpath), str(home / ".local/share/fnm/aliases/default/bin"),
+             str(home / ".local/bin"), str(home / ".opencode/bin")]
+    return which(EXECUTABLES.get(runtime, ""), path=os.pathsep.join(paths))
+
+
+def agent_path(program: str) -> str:
+    return str(Path(program).parent) + os.pathsep + os.environ.get("PATH", os.defpath)
+
+
 MAX_REPLY = 12000
 MAX_HELPER_REPLY = 24000
 MAX_SESSIONS = 16
@@ -111,12 +125,12 @@ def runtime_options(runtime: str) -> dict:
         return {"error": "UNSUPPORTED"}
     if not discovery_enabled():
         return {"error": "DISABLED"}
-    program = which(EXECUTABLES.get(runtime, ""))
+    program = agent_program(runtime)
     if not program:
         return {"error": "UNAVAILABLE"}
     with subprocess.Popen(
         [program, "--help"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        env={**os.environ, "TERM": "dumb", "NO_COLOR": "1", "COLUMNS": "120"},
+        env={**os.environ, "PATH": agent_path(program), "TERM": "dumb", "NO_COLOR": "1", "COLUMNS": "120"},
     ) as process:
         output = bytearray()
         deadline = time.monotonic() + 3
@@ -270,6 +284,26 @@ def read_proc(directory: int, name: str) -> bytes:
         return stream.read(8192)
 
 
+def wrapped_runtime(directory: int, executable: str, foreground: bool) -> str | None:
+    """Recognize interpreter entry points, excluding their workers and subcommands."""
+    if not foreground or not re.fullmatch(r"python(?:3(?:\.\d+)?)?|node|nodejs", executable):
+        return None
+    argv = read_proc(directory, "cmdline").split(b"\0")
+    if executable.startswith("python"):
+        arguments = argv[2:] if argv[1:2] == [b"-I"] else argv[1:]
+        return "freehand" if arguments[:2] == [b"-m", b"freehand"] else None
+    if len(argv) < 2:
+        return None
+    entry = Path(os.fsdecode(argv[1]))
+    if entry.name in ("omnius", "pi"):
+        return entry.name
+    if entry.parts[-3:] in (("omnius", "dist", "launcher.cjs"), ("omnius", "dist", "index.js")):
+        return "omnius"
+    if entry.parts[-4:] == ("pi-coding-agent", "dist", "bundle", "cli.js"):
+        return "pi"
+    return None
+
+
 def process_observation(path: str, pid: str, boot_id: str, uid: int,
                         qtty: dict[int, str], tmux: dict[int, dict] | None = None,
                         *, discover_screen: bool = True, discover_gnome: bool = False) -> dict | None:
@@ -290,6 +324,11 @@ def process_observation(path: str, pid: str, boot_id: str, uid: int,
             return None
         executable = os.readlink("exe", dir_fd=directory)
         runtime = COMMANDS.get(Path(executable).name)
+        if runtime is None:
+            # Omnius runs a Node launcher, a child CLI and a rendering worker
+            # in the same process group. Only the foreground leader owns the row.
+            foreground = fields[4] != b"0" and fields[2] == fields[5] and int(fields[2]) == int(pid)
+            runtime = wrapped_runtime(directory, Path(executable).name, foreground)
         if runtime is None:
             # A wrapper can set its process name. Treat it only as a candidate.
             runtime = COMMANDS.get(command.split(b" (", 1)[1].decode("utf-8", "replace"))
@@ -339,8 +378,8 @@ def snapshot(proc: Path = Path("/proc"), *, qtty: dict[int, str] | None = None, 
     if qtty is None:
         qtty = qtty_session_leaders(qtty_control_socket(uid))
     tmux = tmux_session_leaders(boot_id)
-    runtimes = [{"runtimeId": runtime, "state": "unverified"} for command, runtime in COMMANDS.items()
-                if which(command)]
+    runtimes = [{"runtimeId": runtime, "state": "unverified"} for runtime in COMMANDS.values()
+                if agent_program(runtime)]
     sessions = []
     partial = False
     deadline = time.monotonic() + 0.5
@@ -384,7 +423,7 @@ def agent_attachment(session_id: str, *, browser=False):
     pid = row["pid"]
     path = Path("/proc") / pid
     transcript = None
-    if browser and row["runtimeId"] in ("codex", "pi") and row.get("cwd"):
+    if browser and row["runtimeId"] in ("codex", "pi", "freehand", "opencode", "omnius") and row.get("cwd"):
         from cloudflared_quick_tunnel_agent_transcript import LiveTranscript
 
         transcript = LiveTranscript(path, row["runtimeId"], row["cwd"])

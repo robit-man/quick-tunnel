@@ -34,6 +34,72 @@ class AgentTerminalTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             list(decoder.feed("\x1b[200~untrusted\rinput\x1b[201~"))
 
+    def test_opencode_only_projects_the_unique_visible_session(self):
+        with tempfile.TemporaryDirectory() as temp:
+            reader = transcript.NativeTranscript(Path(temp), "opencode", temp)
+            reader.path = Path(temp) / "opencode.db"
+            prompt = "Show the changes in the existing working directory"
+            answer = "The example is in the second block.\n\n```python\n    print(42)\n```"
+            with transcript.closing(transcript.sqlite3.connect(reader.path)) as db:
+                db.execute("CREATE TABLE session_v2(id, directory, time_archived, time_updated)")
+                db.execute("CREATE TABLE session_message(session_id, seq, type, data)")
+                db.executemany("INSERT INTO session_v2 VALUES(?, ?, NULL, ?)", [("one", temp, 10), ("two", temp, 20)])
+                for session, reply in [("one", answer), ("two", "Unrelated reply")]:
+                    db.execute("INSERT INTO session_message VALUES(?, 1, 'user', ?)",
+                               (session, json.dumps({"text": prompt})))
+                    db.execute("INSERT INTO session_message VALUES(?, 2, 'assistant', ?)",
+                               (session, json.dumps({"content": [{"type": "reasoning", "text": "private"},
+                                                                  {"type": "text", "text": reply}]})))
+                db.commit()
+            self.assertIsNone(reader.read(prompt))
+            self.assertEqual(reader.read(prompt + "\n" + answer), [
+                {"role": "user", "text": prompt}, {"role": "assistant", "text": answer}])
+            self.assertIsNone(reader.read(prompt + "\n" + answer))
+
+    def test_freehand_ignores_harness_and_context_messages(self):
+        record = {"items": [
+            {"role": "user", "content": "[harness] internal instructions"},
+            {"role": "user", "content": "<context>system state</context>\nQuestion"},
+            {"role": "tool", "content": "result"},
+            {"role": "assistant", "content": [{"type": "reasoning", "text": "private"},
+                                                {"type": "text", "text": "Answer\n    code()"}]},
+        ]}
+        self.assertEqual(list(transcript.freehand_messages(record)), [
+            {"role": "user", "text": "Question"}, {"role": "assistant", "text": "Answer\n    code()"}])
+
+    def test_omnius_matches_the_checkpoint_to_the_tui_record_and_live_view(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "environ").write_bytes(b"HOME=" + os.fsencode(root) + b"\0")
+            sessions = root / ".omnius" / "chat-sessions"
+            sessions.mkdir(parents=True)
+            (sessions.parent / "active-conversation.json").write_text(json.dumps({
+                "projectRoot": temp, "activeId": "tui-1"}))
+            turns = [{"role": "user", "content": "A question about this particular repository"},
+                     {"role": "assistant", "content": "A reply with the original **Markdown** preserved"}]
+            (sessions / "tui_tui-1.json").write_text(json.dumps({
+                "id": "tui:tui-1", "projectRoot": temp, "messages": turns}))
+            reader = transcript.NativeTranscript(root, "omnius", temp)
+            self.assertIsNone(reader.read("Another agent in the same project"))
+            self.assertEqual(reader.read("\n".join(turn["content"] for turn in turns)),
+                             [{"role": turn["role"], "text": turn["content"]} for turn in turns])
+
+    def test_pi_finds_the_visible_journal_after_the_writer_closes_it(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "environ").write_bytes(b"PI_CODING_AGENT_DIR=" + os.fsencode(root) + b"\0")
+            (root / "fd").mkdir()
+            folder = root / "sessions" / "--home-project--"
+            folder.mkdir(parents=True)
+            journal = folder / "session.jsonl"
+            text = "A long answer with enough text to identify the correct conversation " * 3
+            records = [{"type": "session", "cwd": "/home/project"},
+                       {"type": "message", "message": {"role": "assistant", "content": text}}]
+            journal.write_text("".join(json.dumps(row) + "\n" for row in records))
+            reader = transcript.LiveTranscript(root, "pi", "/home/project")
+            self.assertIsNone(reader.locate("A different conversation"))
+            self.assertEqual(reader.locate(text), journal)
+
     def test_transcript_uses_message_events_and_preserves_code_and_whitespace(self):
         entries = [
             {"type": "event_msg", "payload": {"type": "item_completed", "item": {
@@ -176,8 +242,27 @@ class AgentInventoryTests(unittest.TestCase):
         return path
 
     def inventory(self):
-        with patch.dict(os.environ, {"PATH": str(self.bin), "QTTY_DIR": str(self.directory / "absent")}):
+        with patch.dict(os.environ, {"PATH": str(self.bin), "HOME": str(self.directory),
+                                    "QTTY_DIR": str(self.directory / "absent")}):
             return agents.snapshot(self.proc)
+
+    def test_foreground_wrappers_have_one_interactive_row(self):
+        for pid, executable, arguments in [
+            (201, "python3.12", ["-I", "-m", "freehand"]),
+            (202, "node", ["/bin/omnius"]),
+            (203, "node", ["/lib/omnius/dist/index.js"]),
+            (204, "node", ["/lib/pi-coding-agent/dist/bundle/cli.js"]),
+            (205, "python3", ["-m", "freehand_helper"]),
+            (206, "node", ["/bin/omnius", "serve", "--daemon"]),
+        ]:
+            path = self.process(pid, os.getuid(), name="MainThread", executable="/bin/" + executable)
+            (path / "cmdline").write_bytes("\0".join([executable, *arguments, ""]).encode())
+            group = 202 if pid == 203 else pid
+            tty = 0 if pid == 206 else 42
+            fields = ["S", "1", str(group), "200", str(tty), str(group)] + ["0"] * 13 + ["100"]
+            (path / "stat").write_text(f"{pid} (MainThread) " + " ".join(fields))
+        self.assertCountEqual([item["runtimeId"] for item in self.inventory()["sessions"]],
+                              ["freehand", "omnius", "pi"])
 
     def test_empty_and_installed_candidate_without_live_process(self):
         empty = self.inventory()

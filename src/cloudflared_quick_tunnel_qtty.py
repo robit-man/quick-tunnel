@@ -417,16 +417,17 @@ def workspace_request() -> int:
 
 
 def exec_workspace_agent(payload: str) -> int:
-    from cloudflared_quick_tunnel_agents import EXECUTABLES, agent_workspace_request, discovery_enabled, own_account
+    from cloudflared_quick_tunnel_agents import agent_path, agent_program, agent_workspace_request, discovery_enabled, own_account
 
     try:
         if not own_account() or not discovery_enabled():
             raise ValueError("Agent workspace access is unavailable")
         runtime, folder, options = agent_workspace_request(json.loads(payload))
         os.chdir(folder)
-        program = shutil.which(EXECUTABLES[runtime])
+        program = agent_program(runtime)
         if not program:
             raise ValueError("The selected framework is unavailable")
+        os.environ["PATH"] = agent_path(program)
         os.environ["SHELL"] = os.environ.pop("QTTY_WORKSPACE_SHELL", "/bin/sh")
         os.execv(program, [program, *options])
     except (ValueError, OSError) as error:
