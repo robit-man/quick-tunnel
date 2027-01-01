@@ -206,14 +206,22 @@ try {
       const launched = page.locator('#panes .terminal-panel').filter({has:page.locator('.pane-label', {hasText:/agent-[a-f0-9]+/})});
       const viewToggle = launched.getByRole('button', {name:'Agent chat view'});
       const log = launched.getByLabel('Live agent conversation');
+      const terminalScreen = launched.locator('.xterm-screen');
+      await viewToggle.waitFor();
+      assert.equal(await viewToggle.getAttribute('aria-pressed'), 'false', 'A new agent must open in its native terminal');
+      assert(await log.isHidden());
+      await terminalScreen.waitFor();
+      await page.keyboard.type('first terminal input');
+      await page.keyboard.press('Enter');
+      await viewToggle.click();
       await log.getByText(new RegExp('active in .*project with spaces with --model browser fixture')).waitFor();
+      await log.getByText('received first terminal input', {exact:false}).waitFor();
       await launched.getByLabel('Agent message').fill('sent in the chat view');
       await launched.getByRole('button', {name:'Send', exact:true}).click();
       await log.getByText('received sent in the chat view', {exact:false}).waitFor();
       await viewToggle.click();
       await log.waitFor({state:'hidden'});
 
-      const terminalScreen = launched.locator('.xterm-screen');
       await terminalScreen.waitFor();
       const readTerminalSize = async label => {
         await launched.locator('.xterm-helper-textarea').focus();
