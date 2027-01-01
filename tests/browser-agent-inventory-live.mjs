@@ -202,7 +202,14 @@ try {
       await page.getByRole('dialog', {name:'Choose a folder for Claude Code'}).waitFor();
       await page.getByRole('button', {name:'project with spaces', exact:true}).dblclick();
       await page.getByRole('navigation', {name:'Folder path'}).getByText('project with spaces').waitFor();
+      const startup = holdNextGateway();
       await page.getByRole('button', {name:'Launch here'}).click();
+      const pending = page.locator('#panes .terminal-panel').nth(2);
+      await pending.waitFor();
+      await pending.locator('.xterm-helper-textarea').focus();
+      await page.keyboard.type('queued before initial output');
+      await page.keyboard.press('Enter');
+      startup.release();
       const launched = page.locator('#panes .terminal-panel').filter({has:page.locator('.pane-label', {hasText:/agent-[a-f0-9]+/})});
       const viewToggle = launched.getByRole('button', {name:'Agent chat view'});
       const log = launched.getByLabel('Live agent conversation');
@@ -215,10 +222,14 @@ try {
       await page.keyboard.press('Enter');
       await viewToggle.click();
       await log.getByText(new RegExp('active in .*project with spaces with --model browser fixture')).waitFor();
+      await log.getByText('received queued before initial output', {exact:false}).waitFor();
       await log.getByText('received first terminal input', {exact:false}).waitFor();
       await launched.getByLabel('Agent message').fill('sent in the chat view');
       await launched.getByRole('button', {name:'Send', exact:true}).click();
       await log.getByText('received sent in the chat view', {exact:false}).waitFor();
+      const receivedLaunch = await readFile(join(fixture.project, '.received-prompts'), 'utf8');
+      assert.deepEqual(receivedLaunch.trim().split('\n').slice(-3),
+        ['queued before initial output', 'first terminal input', 'sent in the chat view']);
       await viewToggle.click();
       await log.waitFor({state:'hidden'});
 
